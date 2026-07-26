@@ -1,4 +1,5 @@
 import type {
+	AuthContext,
 	Awaitable,
 	GenericEndpointContext,
 	HookEndpointContext,
@@ -45,6 +46,30 @@ export interface ApiKeyConfigurationOptions {
 				ctx: GenericEndpointContext;
 				key: string;
 		  }) => Awaitable<boolean>)
+		| undefined;
+	/**
+	 * Request-independent callbacks used by `auth.server.apiKey`.
+	 *
+	 * Request callbacks are intentionally not reused because the headless server
+	 * API has no headers, cookies, request, or endpoint context.
+	 */
+	server?:
+		| {
+				/** Validate a key during headless server verification. */
+				customAPIKeyValidator?:
+					| ((options: {
+							context: AuthContext;
+							key: string;
+					  }) => Awaitable<boolean>)
+					| undefined;
+				/** Default permissions used when a key is created headlessly. */
+				defaultPermissions?:
+					| Statements
+					| ((
+							referenceId: string,
+							context: AuthContext,
+					  ) => Awaitable<Statements>);
+		  }
 		| undefined;
 	/**
 	 * custom key generation function

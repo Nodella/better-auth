@@ -8,10 +8,12 @@ import { APIError } from "better-auth/api";
 import { generateRandomString } from "better-auth/crypto";
 import { mergeSchema } from "better-auth/db";
 import { API_KEY_ERROR_CODES } from "./error-codes";
+import { createApiKeyOperations } from "./operations";
 import type { PredefinedApiKeyOptions } from "./routes";
-import { createApiKeyRoutes, deleteAllExpiredApiKeys } from "./routes";
+import { createApiKeyRoutes } from "./routes";
 import { validateApiKey } from "./routes/verify-api-key";
 import { apiKeySchema } from "./schema";
+import { createApiKeyServerAPI } from "./server";
 import type { ApiKeyConfigurationOptions, ApiKeyOptions } from "./types";
 import { getDate } from "./utils";
 import { PACKAGE_VERSION } from "./version";
@@ -156,16 +158,20 @@ export function apiKey(
 		return null;
 	}
 
-	const routes = createApiKeyRoutes({
+	const operations = createApiKeyOperations({
 		defaultKeyGenerator,
 		configurations,
-		schema,
+		keyHasher: defaultKeyHasher,
 	});
+	const routes = createApiKeyRoutes({ operations });
 
 	return {
 		id: "api-key",
 		version: PACKAGE_VERSION,
 		$ERROR_CODES: API_KEY_ERROR_CODES,
+		server: (_ctx, { run }) => ({
+			apiKey: createApiKeyServerAPI(operations, run),
+		}),
 		hooks: {
 			before: [
 				{
@@ -206,18 +212,17 @@ export function apiKey(
 							ctx,
 							lookupOpts: config,
 							configurations,
-							schema,
 							expectedConfigId: config.configId,
 						});
 
-						const cleanupTask = deleteAllExpiredApiKeys(ctx.context).catch(
-							(err) => {
+						const cleanupTask = operations
+							.deleteExpired(ctx.context)
+							.catch((err) => {
 								ctx.context.logger.error(
 									"Failed to delete expired API keys:",
 									err,
 								);
-							},
-						);
+							});
 						if (config.deferUpdates) {
 							ctx.context.runInBackground(cleanupTask);
 						}
@@ -384,4 +389,5 @@ export function apiKey(
 	} satisfies BetterAuthPlugin;
 }
 
+export type { ApiKeyServerAPI } from "./server";
 export type * from "./types";

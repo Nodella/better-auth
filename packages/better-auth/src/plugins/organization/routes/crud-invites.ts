@@ -299,7 +299,7 @@ export const createInvitation = <O extends OrganizationOptions>(option: O) => {
 			const { invitation } = await bindOrganizationOperations(
 				option,
 				ctx.context,
-				{ session, endpointContext: ctx },
+				{ session, endpointContext: ctx, member },
 			).createInvitation({
 				organizationId,
 				email: inputEmail,
@@ -761,6 +761,7 @@ export const cancelInvitation = <O extends OrganizationOptions>(options: O) =>
 				await bindOrganizationOperations(options, ctx.context, {
 					session,
 					endpointContext: ctx,
+					member,
 				}).cancelInvitation({
 					invitationId: ctx.body.invitationId,
 					cancelledById: session.user.id,

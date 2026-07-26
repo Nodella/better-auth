@@ -1,21 +1,10 @@
-import type { AuthContext } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
 import { APIError } from "@better-auth/core/error";
-import { safeJSONParse } from "@better-auth/core/utils/json";
 import { getSessionFromCtx } from "better-auth/api";
 import * as z from "zod";
-import { API_KEY_TABLE_NAME, API_KEY_ERROR_CODES as ERROR_CODES } from "..";
-import {
-	getApiKeyById,
-	migrateDoubleStringifiedMetadata,
-	setApiKey,
-} from "../adapter";
+import { API_KEY_ERROR_CODES as ERROR_CODES } from "..";
+import type { ApiKeyOperations } from "../operations";
 import { checkOrgApiKeyPermission } from "../org-authorization";
-import type { apiKeySchema } from "../schema";
-import type { ApiKey } from "../types";
-import { getDate } from "../utils";
-import type { PredefinedApiKeyOptions } from ".";
-import { configIdMatches, resolveConfiguration } from ".";
 
 const updateApiKeyBodySchema = z.object({
 	configId: z
@@ -104,18 +93,7 @@ const updateApiKeyBodySchema = z.object({
 		.nullable(),
 });
 
-export function updateApiKey({
-	configurations,
-	schema,
-	deleteAllExpiredApiKeys,
-}: {
-	configurations: PredefinedApiKeyOptions[];
-	schema: ReturnType<typeof apiKeySchema>;
-	deleteAllExpiredApiKeys(
-		ctx: AuthContext,
-		byPassLastCheckTime?: boolean | undefined,
-	): void;
-}) {
+export function updateApiKey({ operations }: { operations: ApiKeyOperations }) {
 	return createAuthEndpoint(
 		"/api-key/update",
 		{
@@ -259,248 +237,64 @@ export function updateApiKey({
 			},
 		},
 		async (ctx) => {
-			const {
-				configId,
-				keyId,
-				expiresIn,
-				enabled,
-				metadata,
-				refillAmount,
-				refillInterval,
-				remaining,
-				name,
-				permissions,
-				rateLimitEnabled,
-				rateLimitTimeWindow,
-				rateLimitMax,
-			} = ctx.body;
-
-			// Updating an API key mutates a credential, so resolve the session from
-			// the authoritative store rather than the signed cookie-cache snapshot,
-			// matching create-api-key. A revoked session must not modify a key within
-			// the cookie-cache window.
 			const session = await getSessionFromCtx(ctx, {
 				disableCookieCache: true,
 			});
-			const authRequired = ctx.request || ctx.headers;
-			const user =
+			const authRequired = Boolean(ctx.request || ctx.headers);
+			const userId =
 				authRequired && !session
-					? null
-					: session?.user || { id: ctx.body.userId };
-
-			if (!user?.id) {
+					? undefined
+					: (session?.user.id ?? ctx.body.userId);
+			if (!userId) {
 				throw APIError.from("UNAUTHORIZED", ERROR_CODES.UNAUTHORIZED_SESSION);
 			}
-
-			if (session && ctx.body.userId && session?.user.id !== ctx.body.userId) {
+			if (session && ctx.body.userId && session.user.id !== ctx.body.userId) {
 				throw APIError.from("UNAUTHORIZED", ERROR_CODES.UNAUTHORIZED_SESSION);
 			}
-
-			if (authRequired) {
-				// if this endpoint was being called from the client,
-				// we must make sure they can't use server-only properties.
-				if (
-					refillAmount !== undefined ||
-					refillInterval !== undefined ||
-					rateLimitMax !== undefined ||
-					rateLimitTimeWindow !== undefined ||
-					rateLimitEnabled !== undefined ||
-					remaining !== undefined ||
-					permissions !== undefined
-				) {
-					throw APIError.from("BAD_REQUEST", ERROR_CODES.SERVER_ONLY_PROPERTY);
-				}
+			if (
+				authRequired &&
+				(ctx.body.refillAmount !== undefined ||
+					ctx.body.refillInterval !== undefined ||
+					ctx.body.rateLimitMax !== undefined ||
+					ctx.body.rateLimitTimeWindow !== undefined ||
+					ctx.body.rateLimitEnabled !== undefined ||
+					ctx.body.remaining !== undefined ||
+					ctx.body.permissions !== undefined)
+			) {
+				throw APIError.from("BAD_REQUEST", ERROR_CODES.SERVER_ONLY_PROPERTY);
 			}
 
-			// Use provided configId or fall back to default config for initial lookup
-			const lookupOpts = resolveConfiguration(
-				ctx.context,
-				configurations,
-				configId,
-			);
-			let apiKey: ApiKey | null = null;
-
-			apiKey = await getApiKeyById(ctx, keyId, lookupOpts);
-
-			if (!apiKey) {
-				throw APIError.from("NOT_FOUND", ERROR_CODES.KEY_NOT_FOUND);
-			}
-
-			if (!configIdMatches(apiKey.configId, lookupOpts.configId)) {
-				throw APIError.from("NOT_FOUND", ERROR_CODES.KEY_NOT_FOUND);
-			}
-
-			// Resolve the correct config based on the API key's configId
-			const opts = resolveConfiguration(
-				ctx.context,
-				configurations,
-				apiKey.configId,
-			);
-
-			// Verify ownership based on config's references type
-			const referencesType = opts.references ?? "user";
-			if (referencesType === "organization") {
-				// For organization-owned keys, verify membership and permission
-				await checkOrgApiKeyPermission(
-					ctx,
-					user.id,
-					apiKey.referenceId,
-					"update",
-				);
-			} else if (apiKey.referenceId !== user.id) {
-				throw APIError.from("NOT_FOUND", ERROR_CODES.KEY_NOT_FOUND);
-			}
-
-			const newValues: Partial<ApiKey> = {};
-
-			if (name !== undefined) {
-				if (name.length < opts.minimumNameLength) {
-					throw APIError.from("BAD_REQUEST", ERROR_CODES.INVALID_NAME_LENGTH);
-				} else if (name.length > opts.maximumNameLength) {
-					throw APIError.from("BAD_REQUEST", ERROR_CODES.INVALID_NAME_LENGTH);
-				}
-				newValues.name = name;
-			}
-
-			if (enabled !== undefined) {
-				newValues.enabled = enabled;
-			}
-			if (expiresIn !== undefined) {
-				if (opts.keyExpiration.disableCustomExpiresTime === true) {
-					throw APIError.from(
-						"BAD_REQUEST",
-						ERROR_CODES.KEY_DISABLED_EXPIRATION,
-					);
-				}
-				if (expiresIn !== null) {
-					// if expires is not null, check if it's under the valid range
-					// if it IS null, this means the user wants to disable expiration time on the key
-					const expiresIn_in_days = expiresIn / (60 * 60 * 24);
-
-					if (expiresIn_in_days < opts.keyExpiration.minExpiresIn) {
-						throw APIError.from(
-							"BAD_REQUEST",
-							ERROR_CODES.EXPIRES_IN_IS_TOO_SMALL,
-						);
-					} else if (expiresIn_in_days > opts.keyExpiration.maxExpiresIn) {
-						throw APIError.from(
-							"BAD_REQUEST",
-							ERROR_CODES.EXPIRES_IN_IS_TOO_LARGE,
-						);
-					}
-				}
-				newValues.expiresAt = expiresIn ? getDate(expiresIn, "sec") : null;
-			}
-
-			if (metadata !== undefined && opts.enableMetadata === true) {
-				if (typeof metadata !== "object") {
-					throw APIError.from("BAD_REQUEST", ERROR_CODES.INVALID_METADATA_TYPE);
-				}
-				// The adapter will automatically apply the schema transform to stringify
-				newValues.metadata = metadata;
-			}
-			if (remaining !== undefined) {
-				newValues.remaining = remaining;
-			}
-			if (refillAmount !== undefined || refillInterval !== undefined) {
-				if (refillAmount !== undefined && refillInterval === undefined) {
-					throw APIError.from(
-						"BAD_REQUEST",
-						ERROR_CODES.REFILL_AMOUNT_AND_INTERVAL_REQUIRED,
-					);
-				} else if (refillInterval !== undefined && refillAmount === undefined) {
-					throw APIError.from(
-						"BAD_REQUEST",
-						ERROR_CODES.REFILL_INTERVAL_AND_AMOUNT_REQUIRED,
-					);
-				}
-				newValues.refillAmount = refillAmount;
-				newValues.refillInterval = refillInterval;
-			}
-
-			if (rateLimitEnabled !== undefined) {
-				newValues.rateLimitEnabled = rateLimitEnabled;
-			}
-			if (rateLimitTimeWindow !== undefined) {
-				newValues.rateLimitTimeWindow = rateLimitTimeWindow;
-			}
-			if (rateLimitMax !== undefined) {
-				newValues.rateLimitMax = rateLimitMax;
-			}
-
-			if (permissions !== undefined) {
-				//@ts-expect-error - we need this to be a string to save into DB.
-				newValues.permissions = JSON.stringify(permissions);
-			}
-
-			if (Object.keys(newValues).length === 0) {
-				throw APIError.from("BAD_REQUEST", ERROR_CODES.NO_VALUES_TO_UPDATE);
-			}
-
-			let newApiKey: ApiKey = apiKey;
-			try {
-				if (opts.storage === "secondary-storage" && opts.fallbackToDatabase) {
-					const dbUpdated = await ctx.context.adapter.update<ApiKey>({
-						model: API_KEY_TABLE_NAME,
-						where: [
-							{
-								field: "id",
-								value: apiKey.id,
-							},
-						],
-						update: newValues,
-					});
-					if (dbUpdated) {
-						await setApiKey(ctx, dbUpdated, opts);
-						newApiKey = dbUpdated;
-					}
-				} else if (opts.storage === "database") {
-					const result = await ctx.context.adapter.update<ApiKey>({
-						model: API_KEY_TABLE_NAME,
-						where: [
-							{
-								field: "id",
-								value: apiKey.id,
-							},
-						],
-						update: newValues,
-					});
-					if (result) newApiKey = result;
-				} else {
-					const updated: ApiKey = {
-						...apiKey,
-						...newValues,
-						updatedAt: new Date(),
-					};
-					await setApiKey(ctx, updated, opts);
-					newApiKey = updated;
-				}
-			} catch (error: any) {
-				throw APIError.fromStatus("INTERNAL_SERVER_ERROR", {
-					message: error?.message,
-				});
-			}
-
-			deleteAllExpiredApiKeys(ctx.context);
-
-			// Migrate legacy double-stringified metadata if needed
-			const migratedMetadata = await migrateDoubleStringifiedMetadata(
+			const result = await operations.update(
 				ctx,
-				newApiKey,
-				opts,
+				{
+					id: ctx.body.keyId,
+					configId: ctx.body.configId,
+					name: ctx.body.name,
+					enabled: ctx.body.enabled,
+					remaining: ctx.body.remaining,
+					refillAmount: ctx.body.refillAmount,
+					refillInterval: ctx.body.refillInterval,
+					metadata: ctx.body.metadata,
+					expiresIn: ctx.body.expiresIn,
+					rateLimitEnabled: ctx.body.rateLimitEnabled,
+					rateLimitTimeWindow: ctx.body.rateLimitTimeWindow,
+					rateLimitMax: ctx.body.rateLimitMax,
+					permissions: ctx.body.permissions,
+				},
+				async (apiKey, configuration) => {
+					if ((configuration.references ?? "user") === "organization") {
+						await checkOrgApiKeyPermission(
+							ctx,
+							userId,
+							apiKey.referenceId,
+							"update",
+						);
+					} else if (apiKey.referenceId !== userId) {
+						throw APIError.from("NOT_FOUND", ERROR_CODES.KEY_NOT_FOUND);
+					}
+				},
 			);
-
-			const { key: _key, ...returningApiKey } = newApiKey;
-
-			return ctx.json({
-				...returningApiKey,
-				metadata: migratedMetadata,
-				permissions: returningApiKey.permissions
-					? safeJSONParse<{
-							[key: string]: string[];
-						}>(returningApiKey.permissions)
-					: null,
-			});
+			return ctx.json(result);
 		},
 	);
 }

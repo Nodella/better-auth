@@ -1,16 +1,10 @@
-import type { AuthContext } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
 import { APIError } from "@better-auth/core/error";
-import { safeJSONParse } from "@better-auth/core/utils/json";
 import { sessionMiddleware } from "better-auth/api";
 import * as z from "zod";
 import { API_KEY_ERROR_CODES as ERROR_CODES } from "..";
-import { getApiKeyById, migrateDoubleStringifiedMetadata } from "../adapter";
+import type { ApiKeyOperations } from "../operations";
 import { checkOrgApiKeyPermission } from "../org-authorization";
-import type { apiKeySchema } from "../schema";
-import type { ApiKey } from "../types";
-import type { PredefinedApiKeyOptions } from ".";
-import { configIdMatches, resolveConfiguration } from ".";
 
 const getApiKeyQuerySchema = z.object({
 	configId: z
@@ -25,18 +19,7 @@ const getApiKeyQuerySchema = z.object({
 	}),
 });
 
-export function getApiKey({
-	configurations,
-	schema,
-	deleteAllExpiredApiKeys,
-}: {
-	configurations: PredefinedApiKeyOptions[];
-	schema: ReturnType<typeof apiKeySchema>;
-	deleteAllExpiredApiKeys(
-		ctx: AuthContext,
-		byPassLastCheckTime?: boolean | undefined,
-	): void;
-}) {
+export function getApiKey({ operations }: { operations: ApiKeyOperations }) {
 	return createAuthEndpoint(
 		"/api-key/get",
 		{
@@ -181,70 +164,24 @@ export function getApiKey({
 			},
 		},
 		async (ctx) => {
-			const { configId, id } = ctx.query;
-
 			const session = ctx.context.session;
-
-			// Use provided configId or fall back to default config for initial lookup
-			const lookupOpts = resolveConfiguration(
-				ctx.context,
-				configurations,
-				configId,
-			);
-			let apiKey: ApiKey | null = null;
-
-			apiKey = await getApiKeyById(ctx, id, lookupOpts);
-
-			if (!apiKey) {
-				throw APIError.from("NOT_FOUND", ERROR_CODES.KEY_NOT_FOUND);
-			}
-
-			if (!configIdMatches(apiKey.configId, lookupOpts.configId)) {
-				throw APIError.from("NOT_FOUND", ERROR_CODES.KEY_NOT_FOUND);
-			}
-
-			// Resolve the correct config based on the API key's configId
-			const opts = resolveConfiguration(
-				ctx.context,
-				configurations,
-				apiKey.configId,
-			);
-
-			// Verify ownership based on config's references type
-			const referencesType = opts.references ?? "user";
-			if (referencesType === "organization") {
-				// For organization-owned keys, verify membership and permission
-				await checkOrgApiKeyPermission(
-					ctx,
-					session.user.id,
-					apiKey.referenceId,
-					"read",
-				);
-			} else if (apiKey.referenceId !== session.user.id) {
-				// User-owned keys - verify user owns the key
-				throw APIError.from("NOT_FOUND", ERROR_CODES.KEY_NOT_FOUND);
-			}
-
-			deleteAllExpiredApiKeys(ctx.context);
-
-			// Migrate legacy double-stringified metadata if needed
-			const metadata = await migrateDoubleStringifiedMetadata(
+			const result = await operations.get(
 				ctx,
-				apiKey,
-				opts,
+				{ id: ctx.query.id, configId: ctx.query.configId },
+				async (apiKey, configuration) => {
+					if ((configuration.references ?? "user") === "organization") {
+						await checkOrgApiKeyPermission(
+							ctx,
+							session.user.id,
+							apiKey.referenceId,
+							"read",
+						);
+					} else if (apiKey.referenceId !== session.user.id) {
+						throw APIError.from("NOT_FOUND", ERROR_CODES.KEY_NOT_FOUND);
+					}
+				},
 			);
-
-			const { key: _key, ...returningApiKey } = apiKey;
-
-			return ctx.json({
-				...returningApiKey,
-				metadata,
-				permissions: returningApiKey.permissions
-					? safeJSONParse<{
-							[key: string]: string[];
-						}>(returningApiKey.permissions)
-					: null,
-			});
+			return ctx.json(result);
 		},
 	);
 }

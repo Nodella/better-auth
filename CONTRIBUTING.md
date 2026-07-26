@@ -13,46 +13,18 @@ By participating in this project, you agree to abide by our [Code of Conduct](CO
    cd better-auth
    ```
 
-2. Install Node.js (LTS version recommended)
+2. Install [Bun](https://bun.com/docs/installation)
 
-   > **Note**: This project is configured to use
-   > [nvm](https://github.com/nvm-sh/nvm) to manage the local Node.js version,
-   > as such this is the simplest way to get you up and running.
-
-   Once installed, use:
+3. Install project dependencies:
 
    ```bash
-   nvm install
-   nvm use
+   bun install
    ```
 
-   Alternatively, see
-   [Node.js installation](https://nodejs.org/en/download) for other supported
-   methods.
-
-3. Install [pnpm](https://pnpm.io/)
-
-   > **Note:** This project is configured to manage [pnpm](https://pnpm.io/) via
-   > [corepack](https://github.com/nodejs/corepack).
-   > Once installed, upon usage you’ll be prompted to install the correct pnpm
-   > version
-
-   Alternatively, use `npm` to install it:
+4. Build the project:
 
    ```bash
-   npm install -g pnpm
-   ```
-
-4. Install project dependencies:
-
-   ```bash
-   pnpm install
-   ```
-
-5. Build the project:
-
-   ```bash
-   pnpm build
+   bun run build
    ```
 
 ## Testing
@@ -62,13 +34,13 @@ Bug fixes and new features must include tests.
 Run the full test suite:
 
 ```bash
-pnpm test
+bun run test
 ```
 
 Or filter by file or directory:
 
 ```bash
-pnpm vitest packages/better-auth/src/plugins/organization --run
+bun run --cwd packages/better-auth test --run src/plugins/organization
 ```
 
 ### Unit Tests
@@ -119,7 +91,7 @@ The documentation site lives in `docs/` and content is organized under `docs/con
 To run the docs locally:
 
 ```bash
-pnpm -F docs dev
+bun run --cwd docs dev
 ```
 
 When making changes to public APIs, please update the relevant documentation.
@@ -162,7 +134,7 @@ To skip a specific hook by command name, use `LEFTHOOK_EXCLUDE`:
 LEFTHOOK_EXCLUDE=spell git commit -m "your message"
 ```
 
-Run `pnpm typecheck` and make sure it passes before opening your PR.
+Run `bun run typecheck` and make sure it passes before opening your PR.
 
 ### Branch Targeting
 
@@ -179,7 +151,7 @@ for you.
 ### Changesets
 
 PRs that touch `packages/**` need a changeset before they can be merged. Run
-`pnpm changeset` when you're ready to submit, or update it during review if
+`bun run changeset` when you're ready to submit, or update it during review if
 your changes evolve. The CLI walks you through picking the affected packages,
 a bump type, and a short user-facing description for the changelog. Commit
 the generated file with your PR.

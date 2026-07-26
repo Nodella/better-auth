@@ -37,8 +37,12 @@ function getOrgOptions(
 		return context.orgOptions as OrganizationOptions;
 	}
 
-	const orgPlugin = context.getPlugin?.("organization");
-	if (orgPlugin && "options" in orgPlugin) {
+	const orgPlugin: unknown = context.getPlugin?.("organization");
+	if (
+		typeof orgPlugin === "object" &&
+		orgPlugin !== null &&
+		"options" in orgPlugin
+	) {
 		return orgPlugin.options as OrganizationOptions;
 	}
 

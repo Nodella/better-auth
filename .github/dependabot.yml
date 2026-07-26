@@ -18,7 +18,7 @@ updates:
         patterns:
           - "*"
 
-  # npm: root pnpm workspace
+  # npm: root Bun workspace
   - package-ecosystem: npm
     directory: "/"
     schedule:

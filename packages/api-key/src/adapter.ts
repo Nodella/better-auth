@@ -1,4 +1,4 @@
-import type { GenericEndpointContext } from "@better-auth/core";
+import type { AuthContext } from "@better-auth/core";
 import type { SecondaryStorage } from "@better-auth/core/db";
 import { mapConcurrent } from "@better-auth/core/utils/async";
 import { safeJSONParse } from "@better-auth/core/utils/json";
@@ -6,6 +6,10 @@ import type { PredefinedApiKeyOptions } from "./routes";
 import type { ApiKey } from "./types";
 
 const STORAGE_CONCURRENCY = 10;
+
+export type ApiKeyOperationContext = {
+	context: AuthContext;
+};
 
 /**
  * Parses double-stringified metadata synchronously without updating the database.
@@ -43,7 +47,7 @@ function needsMetadataMigration(metadata: ApiKey["metadata"]): boolean {
  * Runs all updates in parallel to avoid N sequential database calls.
  */
 export async function batchMigrateLegacyMetadata(
-	ctx: GenericEndpointContext,
+	ctx: ApiKeyOperationContext,
 	apiKeys: ApiKey[],
 	opts: PredefinedApiKeyOptions,
 ): Promise<void> {
@@ -91,7 +95,7 @@ export async function batchMigrateLegacyMetadata(
  * @returns The properly parsed metadata object
  */
 export async function migrateDoubleStringifiedMetadata(
-	ctx: GenericEndpointContext,
+	ctx: ApiKeyOperationContext,
 	apiKey: ApiKey,
 	opts: PredefinedApiKeyOptions,
 ): Promise<Record<string, any> | null> {
@@ -182,7 +186,7 @@ function deserializeApiKey(data: unknown): ApiKey | null {
  * Get the storage instance to use (custom methods take precedence)
  */
 function getStorageInstance(
-	ctx: GenericEndpointContext,
+	ctx: ApiKeyOperationContext,
 	opts: PredefinedApiKeyOptions,
 ): SecondaryStorage | null {
 	if (opts.customStorage) {
@@ -212,7 +216,7 @@ function calculateTTL(apiKey: ApiKey): number | undefined {
  * Get API key from secondary storage by hashed key
  */
 async function getApiKeyFromStorage(
-	ctx: GenericEndpointContext,
+	ctx: ApiKeyOperationContext,
 	hashedKey: string,
 	storage: SecondaryStorage,
 ): Promise<ApiKey | null> {
@@ -225,7 +229,7 @@ async function getApiKeyFromStorage(
  * Get API key from secondary storage by ID
  */
 async function getApiKeyByIdFromStorage(
-	ctx: GenericEndpointContext,
+	ctx: ApiKeyOperationContext,
 	id: string,
 	storage: SecondaryStorage,
 ): Promise<ApiKey | null> {
@@ -300,7 +304,7 @@ async function modifyRefList(
 }
 
 async function setApiKeyInStorage(
-	_ctx: GenericEndpointContext,
+	_ctx: ApiKeyOperationContext,
 	apiKey: ApiKey,
 	storage: SecondaryStorage,
 	ttl: number | undefined,
@@ -335,7 +339,7 @@ async function setApiKeyInStorage(
  * Delete API key from secondary storage
  */
 async function deleteApiKeyFromStorage(
-	ctx: GenericEndpointContext,
+	ctx: ApiKeyOperationContext,
 	apiKey: ApiKey,
 	storage: SecondaryStorage,
 	opts: PredefinedApiKeyOptions,
@@ -366,7 +370,7 @@ async function deleteApiKeyFromStorage(
  * Unified getter for API keys with support for all storage modes
  */
 export async function getApiKey(
-	ctx: GenericEndpointContext,
+	ctx: ApiKeyOperationContext,
 	hashedKey: string,
 	opts: PredefinedApiKeyOptions,
 ): Promise<ApiKey | null> {
@@ -436,7 +440,7 @@ export async function getApiKey(
  * Unified getter for API keys by ID
  */
 export async function getApiKeyById(
-	ctx: GenericEndpointContext,
+	ctx: ApiKeyOperationContext,
 	id: string,
 	opts: PredefinedApiKeyOptions,
 ): Promise<ApiKey | null> {
@@ -506,7 +510,7 @@ export async function getApiKeyById(
  * Unified setter for API keys with support for all storage modes
  */
 export async function setApiKey(
-	ctx: GenericEndpointContext,
+	ctx: ApiKeyOperationContext,
 	apiKey: ApiKey,
 	opts: PredefinedApiKeyOptions,
 ): Promise<void> {
@@ -534,7 +538,7 @@ export async function setApiKey(
  * Unified deleter for API keys with support for all storage modes
  */
 export async function deleteApiKey(
-	ctx: GenericEndpointContext,
+	ctx: ApiKeyOperationContext,
 	apiKey: ApiKey,
 	opts: PredefinedApiKeyOptions,
 ): Promise<void> {
@@ -616,7 +620,7 @@ function applySortingAndPagination(
  * List API keys for a reference (user or org) with support for all storage modes
  */
 export async function listApiKeys(
-	ctx: GenericEndpointContext,
+	ctx: ApiKeyOperationContext,
 	referenceId: string,
 	opts: PredefinedApiKeyOptions,
 	paginationOpts?: ListApiKeysOptions,

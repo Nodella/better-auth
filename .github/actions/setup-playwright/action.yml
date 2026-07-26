@@ -44,7 +44,7 @@ runs:
       env:
         PLAYWRIGHT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
       run: |
-        PLAYWRIGHT_VERSION=$(pnpm --filter=. ls @playwright/test --json | jq --raw-output '.[0].devDependencies["@playwright/test"].version')
+        PLAYWRIGHT_VERSION=$(bun -e 'const manifest = await Bun.file("package.json").json(); console.log(manifest.devDependencies?.["@playwright/test"] ?? manifest.dependencies?.["@playwright/test"] ?? "")')
         if [ -z "$PLAYWRIGHT_VERSION" ] || [ "$PLAYWRIGHT_VERSION" = "null" ]; then
           echo "::error::Could not detect @playwright/test version in ${PLAYWRIGHT_WORKING_DIRECTORY}. Ensure dependencies are installed before running this action."
           exit 1
@@ -87,7 +87,7 @@ runs:
         if [ -n "$PLAYWRIGHT_BROWSERS" ]; then
           read -r -a browser_args <<< "$PLAYWRIGHT_BROWSERS"
         fi
-        pnpm exec playwright install "${browser_args[@]}" --with-deps
+        bunx playwright install "${browser_args[@]}" --with-deps
 
     - name: Install Playwright OS Dependencies (Cache Hit)
       if: steps.cache.outputs.cache-hit == 'true'
@@ -100,4 +100,4 @@ runs:
         if [ -n "$PLAYWRIGHT_BROWSERS" ]; then
           read -r -a browser_args <<< "$PLAYWRIGHT_BROWSERS"
         fi
-        pnpm exec playwright install-deps "${browser_args[@]}"
+        bunx playwright install-deps "${browser_args[@]}"

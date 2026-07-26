@@ -452,6 +452,14 @@ export const auth = betterAuth({
 Store API keys only in secondary storage (e.g., Redis).
 No fallback to database. Best for high-performance scenarios where all keys are migrated to secondary storage.
 
+<Callout type="warn">
+  Secondary-storage-only listing and counter updates require atomic storage
+  primitives to be strict across multiple auth instances. The built-in generic
+  secondary storage contract cannot provide that guarantee. For multi-instance
+  deployments, use database storage or enable `fallbackToDatabase` so the database
+  remains authoritative and secondary storage acts as a cache.
+</Callout>
+
 ```ts title="auth.ts"
 import { createClient } from "redis";
 import { betterAuth } from "better-auth";

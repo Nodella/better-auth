@@ -1,4 +1,4 @@
-import type { AuthContext, GenericEndpointContext } from "@better-auth/core";
+import type { Awaitable } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
 import { APIError } from "@better-auth/core/error";
 import { safeJSONParse } from "@better-auth/core/utils/json";
@@ -6,16 +6,11 @@ import { role } from "better-auth/plugins/access";
 import * as z from "zod";
 import { API_KEY_TABLE_NAME, API_KEY_ERROR_CODES as ERROR_CODES } from "..";
 import { defaultKeyHasher } from "../";
-import {
-	deleteApiKey,
-	getApiKey,
-	migrateDoubleStringifiedMetadata,
-	setApiKey,
-} from "../adapter";
+import type { ApiKeyOperationContext } from "../adapter";
+import { deleteApiKey, getApiKey, setApiKey } from "../adapter";
+import type { ApiKeyOperations } from "../operations";
 import { evaluateRateLimit } from "../rate-limit";
-import type { apiKeySchema } from "../schema";
 import type { ApiKey } from "../types";
-import { isAPIError } from "../utils";
 import type { PredefinedApiKeyOptions } from ".";
 import { configIdMatches, resolveConfiguration } from ".";
 
@@ -24,23 +19,22 @@ export async function validateApiKey({
 	ctx,
 	lookupOpts,
 	configurations,
-	schema,
 	permissions,
 	expectedConfigId,
-	runCustomValidator,
+	validateCustomKey,
 }: {
 	key: string;
 	lookupOpts: PredefinedApiKeyOptions;
 	configurations: PredefinedApiKeyOptions[];
-	schema: ReturnType<typeof apiKeySchema>;
 	permissions?: Record<string, string[]> | undefined;
-	ctx: GenericEndpointContext;
+	ctx: ApiKeyOperationContext;
 	expectedConfigId?: string | undefined;
-	/**
-	 * Run the key's own `customAPIKeyValidator`. Callers that already ran it
-	 * against the correct config leave this off to avoid running it twice.
-	 */
-	runCustomValidator?: boolean | undefined;
+	validateCustomKey?:
+		| ((options: {
+				key: string;
+				configuration: PredefinedApiKeyOptions;
+		  }) => Awaitable<boolean>)
+		| undefined;
 }) {
 	const hashedKey = lookupOpts.disableKeyHashing
 		? key
@@ -67,8 +61,8 @@ export async function validateApiKey({
 		apiKey.configId,
 	);
 
-	if (runCustomValidator && opts.customAPIKeyValidator) {
-		const isValid = await opts.customAPIKeyValidator({ ctx, key });
+	if (validateCustomKey) {
+		const isValid = await validateCustomKey({ key, configuration: opts });
 		if (!isValid) {
 			throw APIError.from("UNAUTHORIZED", ERROR_CODES.KEY_NOT_FOUND);
 		}
@@ -187,7 +181,7 @@ async function claimUsageInDatabase({
 	opts,
 	hashedKey,
 }: {
-	ctx: GenericEndpointContext;
+	ctx: ApiKeyOperationContext;
 	apiKey: ApiKey;
 	opts: PredefinedApiKeyOptions;
 	hashedKey: string;
@@ -230,7 +224,7 @@ async function claimUsageInDatabase({
  * negative. Returns the updated row; throws when the quota is exhausted.
  */
 async function consumeRemaining(
-	ctx: GenericEndpointContext,
+	ctx: ApiKeyOperationContext,
 	apiKey: ApiKey,
 ): Promise<ApiKey> {
 	const now = new Date();
@@ -283,7 +277,7 @@ async function consumeRemaining(
  * the unchanged row when rate limiting does not apply.
  */
 async function consumeRateLimit(
-	ctx: GenericEndpointContext,
+	ctx: ApiKeyOperationContext,
 	apiKey: ApiKey,
 	opts: PredefinedApiKeyOptions,
 ): Promise<ApiKey> {
@@ -389,7 +383,7 @@ async function claimUsageInSecondaryStorage({
 	opts,
 	hashedKey,
 }: {
-	ctx: GenericEndpointContext;
+	ctx: ApiKeyOperationContext;
 	apiKey: ApiKey;
 	opts: PredefinedApiKeyOptions;
 	hashedKey: string;
@@ -499,133 +493,22 @@ const verifyApiKeyBodySchema = z.object({
 		.optional(),
 });
 
-export function verifyApiKey({
-	configurations,
-	schema,
-	deleteAllExpiredApiKeys,
-}: {
-	configurations: PredefinedApiKeyOptions[];
-	schema: ReturnType<typeof apiKeySchema>;
-	deleteAllExpiredApiKeys(
-		ctx: AuthContext,
-		byPassLastCheckTime?: boolean | undefined,
-	): Promise<void>;
-}) {
+export function verifyApiKey({ operations }: { operations: ApiKeyOperations }) {
 	return createAuthEndpoint.serverOnly(
 		{
 			method: "POST",
 			body: verifyApiKeyBodySchema,
 		},
 		async (ctx) => {
-			const { configId, key } = ctx.body;
-
-			// Use provided configId or fall back to default config
-			const lookupOpts = resolveConfiguration(
-				ctx.context,
-				configurations,
-				configId,
+			const result = await operations.verify(
+				ctx,
+				ctx.body,
+				async ({ key, configuration }) => {
+					if (!configuration.customAPIKeyValidator) return true;
+					return await configuration.customAPIKeyValidator({ ctx, key });
+				},
 			);
-
-			// Scoped: lookup config is the key's config, so run the validator now.
-			// Unscoped runs it inside validateApiKey once the key's config is known.
-			if (configId !== undefined && lookupOpts.customAPIKeyValidator) {
-				const isValid = await lookupOpts.customAPIKeyValidator({ ctx, key });
-				if (!isValid) {
-					return ctx.json({
-						valid: false,
-						error: {
-							message: ERROR_CODES.INVALID_API_KEY,
-							code: "KEY_NOT_FOUND" as const,
-						},
-						key: null,
-					});
-				}
-			}
-
-			let apiKey: ApiKey | null = null;
-			let opts: PredefinedApiKeyOptions;
-
-			try {
-				const result = await validateApiKey({
-					key,
-					permissions: ctx.body.permissions,
-					ctx,
-					lookupOpts,
-					configurations,
-					schema,
-					expectedConfigId: configId,
-					// Scoped calls already ran the validator above with the right config.
-					runCustomValidator: configId === undefined,
-				});
-				apiKey = result.apiKey;
-				opts = result.opts;
-
-				if (opts.deferUpdates) {
-					ctx.context.runInBackground(
-						deleteAllExpiredApiKeys(ctx.context).catch((err) => {
-							ctx.context.logger.error(
-								"Failed to delete expired API keys:",
-								err,
-							);
-						}),
-					);
-				}
-			} catch (error) {
-				ctx.context.logger.error("Failed to validate API key:", error);
-				if (isAPIError(error)) {
-					return ctx.json({
-						valid: false,
-						error: {
-							...error.body,
-							message: error.body?.message,
-							code: error.body?.code as string,
-						},
-						key: null,
-					});
-				}
-
-				return ctx.json({
-					valid: false,
-					error: {
-						message: ERROR_CODES.INVALID_API_KEY,
-						code: "INVALID_API_KEY" as const,
-					},
-					key: null,
-				});
-			}
-
-			const { key: _, ...returningApiKey } = apiKey ?? {
-				key: 1,
-				permissions: undefined,
-			};
-
-			// Migrate legacy double-stringified metadata if needed
-			let migratedMetadata: Record<string, any> | null = null;
-			if (apiKey) {
-				migratedMetadata = await migrateDoubleStringifiedMetadata(
-					ctx,
-					apiKey,
-					opts,
-				);
-			}
-
-			returningApiKey.permissions = returningApiKey.permissions
-				? safeJSONParse<{
-						[key: string]: string[];
-					}>(returningApiKey.permissions)
-				: null;
-
-			return ctx.json({
-				valid: true,
-				error: null,
-				key:
-					apiKey === null
-						? null
-						: ({
-								...returningApiKey,
-								metadata: migratedMetadata,
-							} as Omit<ApiKey, "key">),
-			});
+			return ctx.json(result);
 		},
 	);
 }

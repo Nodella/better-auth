@@ -1,18 +1,10 @@
-import type { AuthContext } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
 import { APIError } from "@better-auth/core/error";
 import { sessionMiddleware } from "better-auth/api";
 import * as z from "zod";
-import { API_KEY_TABLE_NAME, API_KEY_ERROR_CODES as ERROR_CODES } from "..";
-import {
-	deleteApiKey as deleteApiKeyFromStorage,
-	getApiKeyById,
-} from "../adapter";
+import { API_KEY_ERROR_CODES as ERROR_CODES } from "..";
+import type { ApiKeyOperations } from "../operations";
 import { checkOrgApiKeyPermission } from "../org-authorization";
-import type { apiKeySchema } from "../schema";
-import type { ApiKey } from "../types";
-import type { PredefinedApiKeyOptions } from ".";
-import { configIdMatches, resolveConfiguration } from ".";
 
 const deleteApiKeyBodySchema = z.object({
 	configId: z
@@ -27,18 +19,7 @@ const deleteApiKeyBodySchema = z.object({
 	}),
 });
 
-export function deleteApiKey({
-	configurations,
-	schema,
-	deleteAllExpiredApiKeys,
-}: {
-	configurations: PredefinedApiKeyOptions[];
-	schema: ReturnType<typeof apiKeySchema>;
-	deleteAllExpiredApiKeys(
-		ctx: AuthContext,
-		byPassLastCheckTime?: boolean | undefined,
-	): void;
-}) {
+export function deleteApiKey({ operations }: { operations: ApiKeyOperations }) {
 	return createAuthEndpoint(
 		"/api-key/delete",
 		{
@@ -88,85 +69,27 @@ export function deleteApiKey({
 			},
 		},
 		async (ctx) => {
-			const { configId, keyId } = ctx.body;
 			const session = ctx.context.session;
 			if (session.user.banned === true) {
 				throw APIError.from("UNAUTHORIZED", ERROR_CODES.USER_BANNED);
 			}
-
-			// Use provided configId or fall back to default config for initial lookup
-			const lookupOpts = resolveConfiguration(
-				ctx.context,
-				configurations,
-				configId,
+			const result = await operations.delete(
+				ctx,
+				{ id: ctx.body.keyId, configId: ctx.body.configId },
+				async (apiKey, configuration) => {
+					if ((configuration.references ?? "user") === "organization") {
+						await checkOrgApiKeyPermission(
+							ctx,
+							session.user.id,
+							apiKey.referenceId,
+							"delete",
+						);
+					} else if (apiKey.referenceId !== session.user.id) {
+						throw APIError.from("NOT_FOUND", ERROR_CODES.KEY_NOT_FOUND);
+					}
+				},
 			);
-			let apiKey: ApiKey | null = null;
-
-			apiKey = await getApiKeyById(ctx, keyId, lookupOpts);
-
-			if (!apiKey) {
-				throw APIError.from("NOT_FOUND", ERROR_CODES.KEY_NOT_FOUND);
-			}
-
-			if (!configIdMatches(apiKey.configId, lookupOpts.configId)) {
-				throw APIError.from("NOT_FOUND", ERROR_CODES.KEY_NOT_FOUND);
-			}
-
-			// Resolve the correct config based on the API key's configId
-			const opts = resolveConfiguration(
-				ctx.context,
-				configurations,
-				apiKey.configId,
-			);
-
-			// Verify ownership - user can only delete their own user-owned keys
-			const referencesType = opts.references ?? "user";
-			if (referencesType === "organization") {
-				// For organization-owned keys, verify membership and permission
-				await checkOrgApiKeyPermission(
-					ctx,
-					session.user.id,
-					apiKey.referenceId,
-					"delete",
-				);
-			} else if (apiKey.referenceId !== session.user.id) {
-				throw APIError.from("NOT_FOUND", ERROR_CODES.KEY_NOT_FOUND);
-			}
-
-			try {
-				if (opts.storage === "secondary-storage" && opts.fallbackToDatabase) {
-					await deleteApiKeyFromStorage(ctx, apiKey, opts);
-					await ctx.context.adapter.delete<ApiKey>({
-						model: API_KEY_TABLE_NAME,
-						where: [
-							{
-								field: "id",
-								value: apiKey.id,
-							},
-						],
-					});
-				} else if (opts.storage === "database") {
-					await ctx.context.adapter.delete<ApiKey>({
-						model: API_KEY_TABLE_NAME,
-						where: [
-							{
-								field: "id",
-								value: apiKey.id,
-							},
-						],
-					});
-				} else {
-					await deleteApiKeyFromStorage(ctx, apiKey, opts);
-				}
-			} catch (error: any) {
-				throw APIError.fromStatus("INTERNAL_SERVER_ERROR", {
-					message: error?.message,
-				});
-			}
-			deleteAllExpiredApiKeys(ctx.context);
-			return ctx.json({
-				success: true,
-			});
+			return ctx.json(result);
 		},
 	);
 }

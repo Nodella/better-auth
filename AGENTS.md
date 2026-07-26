@@ -15,9 +15,9 @@ This is the Better Auth repository - a comprehensive authentication framework fo
 
 ## Commands
 
-- ALWAYS use `pnpm` (never npm, yarn, or bun)
-- NEVER run `pnpm test` (runs all packages). Use `vitest path/to/test -t <pattern>`
-- Type check: `pnpm typecheck`
+- ALWAYS use `bun` (never npm, pnpm, or yarn)
+- NEVER run `bun test` from the repository root (runs all packages). Use `bun run --cwd <package> test --run <path> -t <pattern>`
+- Type check: `bun run typecheck`
 - Formatting/linting runs automatically on commit (Lefthook + Biome). No need to run manually.
 
 ## Writing Code
@@ -65,7 +65,7 @@ This is the Better Auth repository - a comprehensive authentication framework fo
 - Bug fixes and new features MUST include tests
   - For bug fixes: after confirming the reproducible behavior violates the intended contract, write a failing test first, then implement the fix
 - Update docs (`docs/content/docs/`) when changing public API
-- Ensure `pnpm typecheck` passes before finishing
+- Ensure `bun run typecheck` passes before finishing
 - DO NOT COMMIT unless the user explicitly asks
 - Conventional Commits: `feat(scope):`, `fix(scope):`, `docs:`, `chore:`. Use `!` for breaking changes (e.g. `feat(auth)!:`)
 - PRs target `main`

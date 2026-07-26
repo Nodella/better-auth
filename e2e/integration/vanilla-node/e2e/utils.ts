@@ -61,7 +61,7 @@ export function setup(overrides?: Partial<BetterAuthOptions>) {
 		ref,
 		start: async () => {
 			server = await createAuthServer(undefined, overrides);
-			clientChild = spawn("pnpm", ["run", "start:client"], {
+			clientChild = spawn("bun", ["run", "start:client"], {
 				cwd: root,
 				stdio: "pipe",
 			});

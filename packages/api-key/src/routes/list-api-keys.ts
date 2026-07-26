@@ -1,34 +1,8 @@
-import type { AuthContext } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
-import { safeJSONParse } from "@better-auth/core/utils/json";
 import { sessionMiddleware } from "better-auth/api";
 import * as z from "zod";
-import {
-	batchMigrateLegacyMetadata,
-	listApiKeys as listApiKeysFromStorage,
-	parseDoubleStringifiedMetadata,
-} from "../adapter";
+import type { ApiKeyOperations } from "../operations";
 import { checkOrgApiKeyPermission } from "../org-authorization";
-import type { apiKeySchema } from "../schema";
-import type { ApiKey } from "../types";
-import type { PredefinedApiKeyOptions } from ".";
-import { configIdMatches, isDefaultConfigId, resolveConfiguration } from ".";
-
-/**
- * Generate a unique identifier for a configuration's storage backend.
- * Used to group configurations that share the same storage and avoid duplicate queries.
- */
-function getStorageIdentifier(config: PredefinedApiKeyOptions): string {
-	if (config.storage === "database") {
-		return "database";
-	}
-	if (config.customStorage) {
-		return `custom:${config.configId ?? "default"}`;
-	}
-	return config.fallbackToDatabase
-		? "secondary-storage-with-fallback"
-		: "secondary-storage";
-}
 
 const listApiKeysQuerySchema = z
 	.object({
@@ -77,18 +51,7 @@ const listApiKeysQuerySchema = z
 	})
 	.optional();
 
-export function listApiKeys({
-	configurations,
-	schema,
-	deleteAllExpiredApiKeys,
-}: {
-	configurations: PredefinedApiKeyOptions[];
-	schema: ReturnType<typeof apiKeySchema>;
-	deleteAllExpiredApiKeys(
-		ctx: AuthContext,
-		byPassLastCheckTime?: boolean | undefined,
-	): void;
-}) {
+export function listApiKeys({ operations }: { operations: ApiKeyOperations }) {
 	return createAuthEndpoint(
 		"/api-key/list",
 		{
@@ -258,14 +221,7 @@ export function listApiKeys({
 		},
 		async (ctx) => {
 			const session = ctx.context.session;
-			const configId = ctx.query?.configId;
 			const organizationId = ctx.query?.organizationId;
-			const limit =
-				ctx.query?.limit != null ? Number(ctx.query.limit) : undefined;
-			const offset =
-				ctx.query?.offset != null ? Number(ctx.query.offset) : undefined;
-
-			// For organization-owned keys, verify membership and permission
 			if (organizationId) {
 				await checkOrgApiKeyPermission(
 					ctx,
@@ -274,129 +230,17 @@ export function listApiKeys({
 					"read",
 				);
 			}
-
-			const referenceId = organizationId ?? session.user.id;
-			const expectedReferencesType = organizationId ? "organization" : "user";
-
-			let allApiKeys: ApiKey[] = [];
-
-			if (configId) {
-				const resolvedConfig = resolveConfiguration(
-					ctx.context,
-					configurations,
-					configId,
-				);
-
-				const { apiKeys } = await listApiKeysFromStorage(
-					ctx,
-					referenceId,
-					resolvedConfig,
-					{
-						limit: undefined,
-						offset: undefined,
-						sortBy: ctx.query?.sortBy,
-						sortDirection: ctx.query?.sortDirection,
-					},
-				);
-				allApiKeys = apiKeys;
-			} else {
-				// When no configId specified, query each unique storage backend
-				// Group configurations by their effective storage to avoid duplicate queries
-				const storageGroups = new Map<string, PredefinedApiKeyOptions>();
-				for (const config of configurations) {
-					const storageKey = getStorageIdentifier(config);
-					if (!storageGroups.has(storageKey)) {
-						storageGroups.set(storageKey, config);
-					}
-				}
-
-				// Query each unique storage backend in parallel and merge results
-				const groupResults = await Promise.all(
-					[...storageGroups.values()].map((opts) =>
-						listApiKeysFromStorage(ctx, referenceId, opts, {
-							limit: undefined,
-							offset: undefined,
-							sortBy: ctx.query?.sortBy,
-							sortDirection: ctx.query?.sortDirection,
-						}),
-					),
-				);
-				const seenIds = new Set<string>();
-				for (const { apiKeys } of groupResults) {
-					for (const key of apiKeys) {
-						if (!seenIds.has(key.id)) {
-							seenIds.add(key.id);
-							allApiKeys.push(key);
-						}
-					}
-				}
-			}
-
-			// Filter by ownership type (user or organization) based on config's references setting
-			let filteredApiKeys = allApiKeys.filter((key) => {
-				const keyConfig = configurations.find((c) => {
-					// Keys with configId null, undefined, or "default" all match the default config
-					if (isDefaultConfigId(key.configId)) {
-						return isDefaultConfigId(c.configId);
-					}
-					return c.configId === key.configId;
-				});
-				const referencesType = keyConfig?.references ?? "user";
-				return (
-					referencesType === expectedReferencesType &&
-					key.referenceId === referenceId
-				);
+			const result = await operations.list(ctx, {
+				referenceId: organizationId ?? session.user.id,
+				referenceType: organizationId ? "organization" : "user",
+				configId: ctx.query?.configId,
+				limit: ctx.query?.limit == null ? undefined : Number(ctx.query.limit),
+				offset:
+					ctx.query?.offset == null ? undefined : Number(ctx.query.offset),
+				sortBy: ctx.query?.sortBy,
+				sortDirection: ctx.query?.sortDirection,
 			});
-
-			if (configId) {
-				filteredApiKeys = filteredApiKeys.filter((key) =>
-					configIdMatches(key.configId, configId),
-				);
-			}
-
-			const total = filteredApiKeys.length;
-
-			// Apply pagination after filtering
-			let paginatedApiKeys = filteredApiKeys;
-			if (offset !== undefined) {
-				paginatedApiKeys = paginatedApiKeys.slice(offset);
-			}
-			if (limit !== undefined) {
-				paginatedApiKeys = paginatedApiKeys.slice(0, limit);
-			}
-
-			deleteAllExpiredApiKeys(ctx.context);
-
-			// Build response with parsed metadata (synchronous, no DB calls)
-			const returningApiKeys = paginatedApiKeys.map((apiKey) => {
-				const { key: _key, ...rest } = apiKey;
-				return {
-					...rest,
-					metadata: parseDoubleStringifiedMetadata(apiKey.metadata),
-					permissions: rest.permissions
-						? safeJSONParse<{
-								[key: string]: string[];
-							}>(rest.permissions)
-						: null,
-				};
-			});
-
-			// Batch migrate legacy metadata - use first config with database storage
-			const dbConfig = configurations.find(
-				(c) => c.storage === "database" || c.fallbackToDatabase,
-			);
-			if (dbConfig) {
-				await ctx.context.runInBackgroundOrAwait(
-					batchMigrateLegacyMetadata(ctx, paginatedApiKeys, dbConfig),
-				);
-			}
-
-			return ctx.json({
-				apiKeys: returningApiKeys,
-				total,
-				limit,
-				offset,
-			});
+			return ctx.json(result);
 		},
 	);
 }

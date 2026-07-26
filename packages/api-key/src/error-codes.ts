@@ -18,7 +18,11 @@ export const API_KEY_ERROR_CODES = defineErrorCodes({
 	EXPIRES_IN_IS_TOO_LARGE:
 		"The expiresIn is larger than the predefined maximum value.",
 	INVALID_REMAINING: "The remaining count is either too large or too small.",
+	INVALID_NUMERIC_VALUE: "API key numeric values must be finite numbers.",
+	INVALID_PAGINATION: "Pagination values must be non-negative integers.",
 	INVALID_PREFIX_LENGTH: "The prefix length is either too large or too small.",
+	INVALID_PREFIX_FORMAT:
+		"Invalid prefix format. Use only letters, numbers, underscores, and hyphens.",
 	INVALID_NAME_LENGTH: "The name length is either too large or too small.",
 	METADATA_DISABLED: "Metadata is disabled.",
 	RATE_LIMIT_EXCEEDED: "Rate limit exceeded.",

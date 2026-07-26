@@ -13,7 +13,7 @@
     "allcontributors[bot]",
     "better-release[bot]"
   ],
-  "ignorePatterns": "**/pnpm-lock.yaml\n**/__snapshots__/**\n.changeset/*.md\n**/drizzle/meta/**",
+  "ignorePatterns": "**/bun.lock\n**/__snapshots__/**\n.changeset/*.md\n**/drizzle/meta/**",
   "context": {
     "repos": [
       "better-auth/better-call",

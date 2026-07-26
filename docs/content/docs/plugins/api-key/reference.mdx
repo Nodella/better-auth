@@ -28,6 +28,30 @@ A custom function to get the API key from the context.
 
 A custom function to validate the API key.
 
+`server` <span className="opacity-70">`{ customAPIKeyValidator?, defaultPermissions? }`</span>
+
+Request-independent callbacks for `auth.server.apiKey`. These callbacks receive
+the auth `context`, never an endpoint context, request, or headers.
+
+```ts title="auth.ts"
+apiKey({
+  customAPIKeyValidator: async ({ ctx, key }) => validateRequestKey(ctx, key),
+  permissions: {
+    defaultPermissions: async (referenceId, ctx) =>
+      permissionsFromRequest(referenceId, ctx),
+  },
+  server: {
+    customAPIKeyValidator: async ({ context, key }) =>
+      validateInternalKey(context, key),
+    defaultPermissions: async (referenceId, context) =>
+      permissionsFromDatabase(referenceId, context),
+  },
+})
+```
+
+If a request-scoped callback is configured without its server equivalent, the
+corresponding headless operation fails closed with a configuration error.
+
 `customKeyGenerator` <span className="opacity-70">`(options: { length: number; prefix: string | undefined; }) => string | Promise<string>`</span>
 
 A custom function to generate the API key.

@@ -193,6 +193,7 @@ dist
 .turbo/
 .tsup
 .todo
+.nodella-release/
 
 
 android/

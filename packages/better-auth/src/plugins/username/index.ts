@@ -13,8 +13,10 @@ import { mergeSchema, parseUserOutput } from "../../db";
 import type { InferOptionSchema } from "../../types/plugins";
 import { PACKAGE_VERSION } from "../../version";
 import { USERNAME_ERROR_CODES as ERROR_CODES } from "./error-codes";
+import { createUsernameOperations } from "./operations";
 import type { UsernameSchema } from "./schema";
 import { getSchema } from "./schema";
+import { createUsernameServerAPI } from "./server";
 
 export { USERNAME_ERROR_CODES } from "./error-codes";
 
@@ -122,94 +124,11 @@ const isUsernameAvailableBodySchema = z.object({
 });
 
 export const username = (options?: UsernameOptions | undefined) => {
-	const normalizer = (username: string) => {
-		if (options?.usernameNormalization === false) {
-			return username;
-		}
-		if (options?.usernameNormalization) {
-			return options.usernameNormalization(username);
-		}
-		return username.toLowerCase();
-	};
-
-	const displayUsernameNormalizer = (displayUsername: string) => {
-		return options?.displayUsernameNormalization
-			? options.displayUsernameNormalization(displayUsername)
-			: displayUsername;
-	};
-
-	const minUsernameLength = options?.minUsernameLength || 3;
-	const maxUsernameLength = options?.maxUsernameLength || 30;
-	const validator = options?.usernameValidator || defaultUsernameValidator;
+	const operations = createUsernameOperations(options);
+	const normalizer = operations.normalizeUsername;
+	const displayUsernameNormalizer = operations.normalizeDisplayUsername;
 
 	const pathsWithHttpHookValidation = ["/sign-up/email", "/update-user"];
-
-	const getUsernameToValidate = (username: string) =>
-		options?.validationOrder?.username === "post-normalization"
-			? normalizer(username)
-			: username;
-
-	async function validateUsernameValue(username: string) {
-		const usernameToValidate = getUsernameToValidate(username);
-		if (usernameToValidate.length < minUsernameLength) {
-			return ERROR_CODES.USERNAME_TOO_SHORT;
-		}
-
-		if (usernameToValidate.length > maxUsernameLength) {
-			return ERROR_CODES.USERNAME_TOO_LONG;
-		}
-
-		const valid = await validator(usernameToValidate);
-		if (!valid) {
-			return ERROR_CODES.INVALID_USERNAME;
-		}
-
-		return null;
-	}
-
-	async function validateUsername(
-		username: string,
-		displayUsername: string | null,
-		adapter: { findOne: <T>(opts: any) => Promise<T | null> },
-		currentUserId?: string | null,
-	) {
-		const validationError = await validateUsernameValue(username);
-		if (validationError) {
-			throw APIError.from("BAD_REQUEST", validationError);
-		}
-
-		const normalizedUsername = normalizer(username);
-		const existingUser = await adapter.findOne<User>({
-			model: "user",
-			where: [{ field: "username", value: normalizedUsername }],
-		});
-
-		if (existingUser) {
-			if (!currentUserId || existingUser.id !== currentUserId) {
-				throw APIError.from(
-					"BAD_REQUEST",
-					ERROR_CODES.USERNAME_IS_ALREADY_TAKEN,
-				);
-			}
-		}
-
-		if (displayUsername && options?.displayUsernameValidator) {
-			const displayUsernameToValidate =
-				options?.validationOrder?.displayUsername === "post-normalization"
-					? displayUsernameNormalizer(displayUsername)
-					: displayUsername;
-
-			const validDisplayUsername = await options.displayUsernameValidator(
-				displayUsernameToValidate,
-			);
-			if (!validDisplayUsername) {
-				throw APIError.from(
-					"BAD_REQUEST",
-					ERROR_CODES.INVALID_DISPLAY_USERNAME,
-				);
-			}
-		}
-	}
 
 	return {
 		id: "username",
@@ -235,10 +154,10 @@ export const username = (options?: UsernameOptions | undefined) => {
 
 									if (username) {
 										if (!skipValidation) {
-											await validateUsername(
+											await operations.validateUsername(
+												ctx,
 												username,
 												displayUsername,
-												ctx.adapter,
 											);
 										}
 
@@ -285,10 +204,10 @@ export const username = (options?: UsernameOptions | undefined) => {
 											const currentUserId =
 												context?.context?.session?.user?.id ||
 												("id" in user ? (user.id as string) : null);
-											await validateUsername(
+											await operations.validateUsername(
+												ctx,
 												username,
 												displayUsername,
-												ctx.adapter,
 												currentUserId,
 											);
 										}
@@ -325,6 +244,9 @@ export const username = (options?: UsernameOptions | undefined) => {
 				},
 			};
 		},
+		server: (_ctx, { run }) => ({
+			username: createUsernameServerAPI(options, run),
+		}),
 		endpoints: {
 			signInUsername: createAuthEndpoint(
 				"/sign-in/username",
@@ -560,58 +482,15 @@ export const username = (options?: UsernameOptions | undefined) => {
 					body: isUsernameAvailableBodySchema,
 				},
 				async (ctx) => {
-					const username = ctx.body.username;
-					if (!username) {
+					if (!ctx.body.username) {
 						throw APIError.from(
 							"UNPROCESSABLE_ENTITY",
 							ERROR_CODES.INVALID_USERNAME,
 						);
 					}
-
-					const minUsernameLength = options?.minUsernameLength || 3;
-					const maxUsernameLength = options?.maxUsernameLength || 30;
-
-					if (username.length < minUsernameLength) {
-						throw APIError.from(
-							"UNPROCESSABLE_ENTITY",
-							ERROR_CODES.USERNAME_TOO_SHORT,
-						);
-					}
-
-					if (username.length > maxUsernameLength) {
-						throw APIError.from(
-							"UNPROCESSABLE_ENTITY",
-							ERROR_CODES.USERNAME_TOO_LONG,
-						);
-					}
-
-					const validator =
-						options?.usernameValidator || defaultUsernameValidator;
-
-					const valid = await validator(username);
-					if (!valid) {
-						throw APIError.from(
-							"UNPROCESSABLE_ENTITY",
-							ERROR_CODES.INVALID_USERNAME,
-						);
-					}
-					const user = await ctx.context.adapter.findOne<User>({
-						model: "user",
-						where: [
-							{
-								field: "username",
-								value: normalizer(username),
-							},
-						],
-					});
-					if (user) {
-						return ctx.json({
-							available: false,
-						});
-					}
-					return ctx.json({
-						available: true,
-					});
+					return ctx.json(
+						await operations.isAvailable(ctx.context, ctx.body.username),
+					);
 				},
 			),
 		},
@@ -636,7 +515,7 @@ export const username = (options?: UsernameOptions | undefined) => {
 						) {
 							return;
 						}
-						const validationError = await validateUsernameValue(
+						const validationError = await operations.validateUsernameValue(
 							ctx.body.displayUsername,
 						);
 						if (!validationError) {
@@ -655,7 +534,8 @@ export const username = (options?: UsernameOptions | undefined) => {
 						const username = ctx.body.username;
 
 						if (username !== undefined && typeof username === "string") {
-							const validationError = await validateUsernameValue(username);
+							const validationError =
+								await operations.validateUsernameValue(username);
 							if (validationError) {
 								throw APIError.from("BAD_REQUEST", validationError);
 							}

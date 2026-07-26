@@ -1,0 +1,71 @@
+---
+title: Headless Server API
+description: Use Better Auth from trusted workers and internal services without requests or headers.
+---
+
+The `auth.server` API is the request-independent surface for trusted application
+code. It is intended for workers, queues, scheduled jobs, scripts, and internal
+services that share the same durable auth state.
+
+```ts title="auth.ts"
+import { betterAuth } from "better-auth"
+
+export const auth = betterAuth({
+  headless: true,
+  database,
+  secret: process.env.BETTER_AUTH_SECRET,
+})
+```
+
+`headless: true` suppresses the missing-`baseURL` warning. It does not disable
+the HTTP API, and it does not make request-scoped `auth.api` methods headerless.
+URL-generating OAuth, email, and redirect flows still need a public base URL.
+
+## Trust model
+
+Server methods are trusted by construction. They do not read or create headers,
+cookies, requests, endpoint contexts, or an ambient current user. Plugin server
+methods also skip actor-session permission checks. Keep the auth instance in
+trusted server code and validate authorization at your own application boundary.
+
+## Core operations
+
+```ts
+const user = await auth.server.user(userId).get()
+const accounts = await auth.server.user(userId).listAccounts()
+const session = await auth.server.user(userId).createSession()
+
+await auth.server.user(userId).setPassword("new-password", {
+  revokeSessions: true,
+})
+
+const resolved = await auth.server.session(session.token).get()
+await auth.server.session(session.token).revoke()
+```
+
+`auth.server.getUser(userId)` is an alias for `auth.server.user(userId)`.
+
+## Plugin namespaces
+
+Configured plugins extend `auth.server` with typed namespaces:
+
+* `admin()` adds `auth.server.admin` for user administration, roles, bans,
+  passwords, and session revocation.
+* `organization()` adds `auth.server.organization` for organizations, members,
+  invitations, and teams when teams are enabled.
+* `username()` adds `auth.server.username` for availability, lookup, and trusted
+  username updates.
+* `apiKey()` adds `auth.server.apiKey` for key creation, lookup, listing, updates,
+  verification, deletion, and expiration cleanup.
+
+The namespace is present in TypeScript only when its plugin is configured.
+
+## Multiple instances
+
+Server operations use the internal adapter and each plugin's storage adapter. Two
+auth instances connected to the same database therefore observe the same users,
+sessions, organizations, and keys. They do not synchronize process memory.
+
+For strict multi-instance API-key writes, use database storage or secondary
+storage with `fallbackToDatabase: true`. Generic secondary-storage-only mode
+cannot make list and counter read-modify-write operations atomic across processes.

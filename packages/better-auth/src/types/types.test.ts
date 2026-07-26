@@ -5,7 +5,7 @@ import { createAuthEndpoint } from "../api";
 import { betterAuth } from "../auth/minimal";
 import type { InferCtx } from "../client/path-to-object";
 import { tanstackStartCookies } from "../integrations/tanstack-start";
-import { admin, organization, twoFactor } from "../plugins";
+import { admin, organization, twoFactor, username } from "../plugins";
 import { getTestInstance } from "../test-utils/test-instance";
 import type { Auth } from "./auth";
 import type { HasRequiredKeys } from "./helper";
@@ -167,6 +167,9 @@ describe("general types", async () => {
 		const { auth: teamOrgAuth } = await getTestInstance({
 			plugins: [organization({ teams: { enabled: true } })],
 		});
+		const { auth: usernameAuth } = await getTestInstance({
+			plugins: [username()],
+		});
 		const { auth: baseAuth } = await getTestInstance();
 
 		expectTypeOf<typeof auth.server>().toHaveProperty("admin");
@@ -178,11 +181,16 @@ describe("general types", async () => {
 		expectTypeOf<typeof teamOrgAuth.server.organization>().toHaveProperty(
 			"createTeam",
 		);
+		expectTypeOf<typeof usernameAuth.server>().toHaveProperty("username");
+		expectTypeOf<typeof usernameAuth.server.username.set>().toBeFunction();
 		expectTypeOf<
 			"admin" extends keyof typeof baseAuth.server ? true : false
 		>().toEqualTypeOf<false>();
 		expectTypeOf<
 			"organization" extends keyof typeof baseAuth.server ? true : false
+		>().toEqualTypeOf<false>();
+		expectTypeOf<
+			"username" extends keyof typeof baseAuth.server ? true : false
 		>().toEqualTypeOf<false>();
 	});
 

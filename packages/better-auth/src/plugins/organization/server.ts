@@ -30,6 +30,8 @@ export type OrganizationServerRun = <Result>(
 export type OrganizationOperationContext = {
 	session?: { user: User; session: Session } | null | undefined;
 	endpointContext?: GenericEndpointContext | undefined;
+	member?: Member | undefined;
+	missingUserStatus?: "BAD_REQUEST" | "NOT_FOUND" | undefined;
 };
 
 type ServerUser = User & Record<string, unknown>;
@@ -269,12 +271,33 @@ function asHookTeam<O extends OrganizationOptions>(
 	return team as ServerTeam;
 }
 
-async function requireUser(ctx: AuthContext, userId: string): Promise<User> {
+async function resolveOperationUser(
+	ctx: AuthContext,
+	userId: string,
+	operationContext: OrganizationOperationContext,
+): Promise<User> {
+	if (operationContext.session?.user.id === userId) {
+		return operationContext.session.user;
+	}
 	const user = await ctx.internalAdapter.findUserById(userId);
 	if (!user) {
-		throw APIError.from("NOT_FOUND", BASE_ERROR_CODES.USER_NOT_FOUND);
+		throw APIError.from(
+			operationContext.missingUserStatus ?? "NOT_FOUND",
+			BASE_ERROR_CODES.USER_NOT_FOUND,
+		);
 	}
 	return user;
+}
+
+function resolveOperationMember(
+	operationContext: OrganizationOperationContext,
+	userId: string,
+	organizationId: string,
+): Member | undefined {
+	const member = operationContext.member;
+	return member?.userId === userId && member.organizationId === organizationId
+		? member
+		: undefined;
 }
 
 async function validateRoles<O extends OrganizationOptions>(
@@ -355,7 +378,7 @@ export function createOrganizationOperations<O extends OrganizationOptions>(
 			data,
 		}) => {
 			return await run(async (ctx) => {
-				const user = await requireUser(ctx, userId);
+				const user = await resolveOperationUser(ctx, userId, operationContext);
 				const adapter = getOrgAdapter<O>(ctx, options);
 				const userOrganizations = await adapter.listOrganizations(user.id);
 				const hasReachedOrgLimit =
@@ -544,11 +567,13 @@ export function createOrganizationOperations<O extends OrganizationOptions>(
 				let user: User | undefined;
 				let member: ServerMember | undefined;
 				if (userId) {
-					user = await requireUser(ctx, userId);
-					const foundMember = await adapter.findMemberByOrgId({
-						userId,
-						organizationId,
-					});
+					user = await resolveOperationUser(ctx, userId, operationContext);
+					const foundMember =
+						resolveOperationMember(operationContext, userId, organizationId) ??
+						(await adapter.findMemberByOrgId({
+							userId,
+							organizationId,
+						}));
 					if (!foundMember) {
 						throw APIError.from(
 							"BAD_REQUEST",
@@ -613,7 +638,9 @@ export function createOrganizationOperations<O extends OrganizationOptions>(
 					options,
 					organizationId,
 				);
-				const user = userId ? await requireUser(ctx, userId) : undefined;
+				const user = userId
+					? await resolveOperationUser(ctx, userId, operationContext)
+					: undefined;
 				if (user && options.organizationHooks?.beforeDeleteOrganization) {
 					await options.organizationHooks.beforeDeleteOrganization({
 						organization: asHookOrganization(organization),
@@ -632,7 +659,7 @@ export function createOrganizationOperations<O extends OrganizationOptions>(
 		},
 		listForUser: async ({ userId }) => {
 			return await run(async (ctx) => {
-				await requireUser(ctx, userId);
+				await resolveOperationUser(ctx, userId, operationContext);
 				const adapter = getOrgAdapter<O>(ctx, options);
 				return {
 					organizations: await adapter.listOrganizations(userId),
@@ -641,7 +668,7 @@ export function createOrganizationOperations<O extends OrganizationOptions>(
 		},
 		addMember: async ({ organizationId, userId, role, teamId, data }) => {
 			return await run(async (ctx) => {
-				const user = await requireUser(ctx, userId);
+				const user = await resolveOperationUser(ctx, userId, operationContext);
 				const organization = await requireOrganization(
 					ctx,
 					options,
@@ -767,7 +794,11 @@ export function createOrganizationOperations<O extends OrganizationOptions>(
 					options,
 					organizationId,
 				);
-				const user = await requireUser(ctx, member.userId);
+				const user = await resolveOperationUser(
+					ctx,
+					member.userId,
+					operationContext,
+				);
 				if (options.organizationHooks?.beforeRemoveMember) {
 					await options.organizationHooks.beforeRemoveMember({
 						member: asHookMember(member),
@@ -805,7 +836,11 @@ export function createOrganizationOperations<O extends OrganizationOptions>(
 					options,
 					member.organizationId,
 				);
-				const user = await requireUser(ctx, member.userId);
+				const user = await resolveOperationUser(
+					ctx,
+					member.userId,
+					operationContext,
+				);
 				const previousRole = member.role;
 				let newRole = await validateRoles(
 					ctx,
@@ -864,12 +899,18 @@ export function createOrganizationOperations<O extends OrganizationOptions>(
 				if (!z.email().safeParse(normalizedEmail).success) {
 					throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.INVALID_EMAIL);
 				}
-				const inviter = await requireUser(ctx, inviterId);
+				const inviter = await resolveOperationUser(
+					ctx,
+					inviterId,
+					operationContext,
+				);
 				const adapter = getOrgAdapter<O>(ctx, options);
-				const member = await adapter.findMemberByOrgId({
-					userId: inviterId,
-					organizationId,
-				});
+				const member =
+					resolveOperationMember(operationContext, inviterId, organizationId) ??
+					(await adapter.findMemberByOrgId({
+						userId: inviterId,
+						organizationId,
+					}));
 				if (!member) {
 					throw APIError.from(
 						"BAD_REQUEST",
@@ -1084,7 +1125,7 @@ export function createOrganizationOperations<O extends OrganizationOptions>(
 					invitation.organizationId,
 				);
 				const cancelledBy = cancelledById
-					? await requireUser(ctx, cancelledById)
+					? await resolveOperationUser(ctx, cancelledById, operationContext)
 					: undefined;
 				if (cancelledBy && options.organizationHooks?.beforeCancelInvitation) {
 					await options.organizationHooks.beforeCancelInvitation({
@@ -1135,7 +1176,9 @@ export function createOrganizationOperations<O extends OrganizationOptions>(
 					options,
 					organizationId,
 				);
-				const user = userId ? await requireUser(ctx, userId) : undefined;
+				const user = userId
+					? await resolveOperationUser(ctx, userId, operationContext)
+					: undefined;
 				const existingTeams = await adapter.listTeams(organizationId);
 				const maximum =
 					typeof options.teams?.maximumTeams === "function"
@@ -1218,7 +1261,9 @@ export function createOrganizationOperations<O extends OrganizationOptions>(
 					options,
 					team.organizationId,
 				);
-				const user = userId ? await requireUser(ctx, userId) : undefined;
+				const user = userId
+					? await resolveOperationUser(ctx, userId, operationContext)
+					: undefined;
 				let updateData = { ...data };
 				if (user && options.organizationHooks?.beforeUpdateTeam) {
 					const response = await options.organizationHooks.beforeUpdateTeam({
@@ -1276,7 +1321,9 @@ export function createOrganizationOperations<O extends OrganizationOptions>(
 						ORGANIZATION_ERROR_CODES.UNABLE_TO_REMOVE_LAST_TEAM,
 					);
 				}
-				const user = userId ? await requireUser(ctx, userId) : undefined;
+				const user = userId
+					? await resolveOperationUser(ctx, userId, operationContext)
+					: undefined;
 				if (options.organizationHooks?.beforeDeleteTeam) {
 					await options.organizationHooks.beforeDeleteTeam({
 						team: asHookTeam(team),
@@ -1345,7 +1392,7 @@ export function bindOrganizationOperations<O extends OrganizationOptions>(
 	return createOrganizationOperations(
 		options,
 		async (operation) => operation(context),
-		operationContext,
+		{ missingUserStatus: "BAD_REQUEST", ...operationContext },
 	);
 }
 
@@ -1357,6 +1404,6 @@ export function bindOrganizationTeamOperations<O extends OrganizationOptions>(
 	return createOrganizationOperations(
 		options,
 		async (operation) => operation(context),
-		operationContext,
+		{ missingUserStatus: "BAD_REQUEST", ...operationContext },
 	) as unknown as OrganizationTeamOperationsAPI<O>;
 }

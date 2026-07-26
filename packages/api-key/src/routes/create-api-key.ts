@@ -1,19 +1,11 @@
-import type { AuthContext, Awaitable } from "@better-auth/core";
 import { createAuthEndpoint } from "@better-auth/core/api";
 import { APIError } from "@better-auth/core/error";
-import { generateId } from "@better-auth/core/utils/id";
-import { safeJSONParse } from "@better-auth/core/utils/json";
 import { getSessionFromCtx } from "better-auth/api";
 import * as z from "zod";
-import { API_KEY_TABLE_NAME, API_KEY_ERROR_CODES as ERROR_CODES } from "..";
-import { defaultKeyHasher } from "../";
-import { setApiKey } from "../adapter";
+import { API_KEY_ERROR_CODES as ERROR_CODES } from "..";
+import { resolveConfiguration } from "../configuration";
+import type { ApiKeyOperations } from "../operations";
 import { checkOrgApiKeyPermission } from "../org-authorization";
-import type { apiKeySchema } from "../schema";
-import type { ApiKey } from "../types";
-import { getDate } from "../utils";
-import type { PredefinedApiKeyOptions } from ".";
-import { resolveConfiguration } from ".";
 
 const createApiKeyBodySchema = z.object({
 	configId: z
@@ -109,23 +101,7 @@ const createApiKeyBodySchema = z.object({
 		.optional(),
 });
 
-export function createApiKey({
-	defaultKeyGenerator,
-	configurations,
-	schema,
-	deleteAllExpiredApiKeys,
-}: {
-	defaultKeyGenerator: (options: {
-		length: number;
-		prefix: string | undefined;
-	}) => Awaitable<string>;
-	configurations: PredefinedApiKeyOptions[];
-	schema: ReturnType<typeof apiKeySchema>;
-	deleteAllExpiredApiKeys(
-		ctx: AuthContext,
-		byPassLastCheckTime?: boolean | undefined,
-	): void;
-}) {
+export function createApiKey({ operations }: { operations: ApiKeyOperations }) {
 	return createAuthEndpoint(
 		"/api-key/create",
 		{
@@ -271,6 +247,9 @@ export function createApiKey({
 			},
 		},
 		async (ctx) => {
+			const session = await getSessionFromCtx(ctx, {
+				disableCookieCache: true,
+			});
 			const {
 				configId,
 				name,
@@ -285,251 +264,85 @@ export function createApiKey({
 				rateLimitTimeWindow,
 				rateLimitEnabled,
 			} = ctx.body;
+			const configuration = resolveConfiguration(
+				ctx.context,
+				operations.configurations,
+				configId,
+			);
+			const referencesType = configuration.references ?? "user";
+			const isClientRequest = Boolean(ctx.request || ctx.headers);
+			const usesServerOnlyProperties =
+				refillAmount !== undefined ||
+				refillInterval !== undefined ||
+				rateLimitMax !== undefined ||
+				rateLimitTimeWindow !== undefined ||
+				rateLimitEnabled !== undefined ||
+				permissions !== undefined ||
+				remaining !== null;
 
-			const opts = resolveConfiguration(ctx.context, configurations, configId);
-			const keyGenerator = opts.customKeyGenerator || defaultKeyGenerator;
-			// Creating an API key mints a long-lived credential, so resolve the
-			// session from the authoritative store rather than the signed
-			// cookie-cache snapshot. A revoked session — including the
-			// session deletion performed when a user is banned — would
-			// otherwise still be accepted within the cookie-cache window,
-			// letting it mint a fresh key that outlives the revoked session.
-			const session = await getSessionFromCtx(ctx, {
-				disableCookieCache: true,
-			});
-			const isClientRequest = ctx.request || ctx.headers;
-
-			// if this endpoint was being called from the client,
-			// we must make sure they can't use server-only properties.
-			const isUsingServerOnlyProps = (() => {
-				return (
-					refillAmount !== undefined ||
-					refillInterval !== undefined ||
-					rateLimitMax !== undefined ||
-					rateLimitTimeWindow !== undefined ||
-					rateLimitEnabled !== undefined ||
-					permissions !== undefined ||
-					remaining !== null
-				);
-			})();
-
-			// client: can't use server-only properties
-			if (isClientRequest && isUsingServerOnlyProps) {
+			if (isClientRequest && usesServerOnlyProperties) {
 				throw APIError.from("BAD_REQUEST", ERROR_CODES.SERVER_ONLY_PROPERTY);
 			}
-
-			// client: can't specify userId - it's derived from session
-			// Only check for actual HTTP requests (ctx.request is set), not direct API calls with just headers
 			if (ctx.request && ctx.body.userId !== undefined) {
 				throw APIError.from("UNAUTHORIZED", ERROR_CODES.UNAUTHORIZED_SESSION);
 			}
 
-			// Determine the reference type and ID based on configuration
-			const referencesType = opts.references ?? "user";
 			let referenceId: string;
-
 			if (referencesType === "organization") {
-				// Organization-owned API keys
-				const orgId = ctx.body.organizationId;
-				if (!orgId) {
-					const msg = ERROR_CODES.ORGANIZATION_ID_REQUIRED;
-					throw APIError.from("BAD_REQUEST", msg);
+				const organizationId = ctx.body.organizationId;
+				if (!organizationId) {
+					throw APIError.from(
+						"BAD_REQUEST",
+						ERROR_CODES.ORGANIZATION_ID_REQUIRED,
+					);
 				}
-
-				// Get user ID from session or body
 				const userId = session?.user.id || ctx.body.userId;
 				if (!userId) {
 					throw APIError.from("UNAUTHORIZED", ERROR_CODES.UNAUTHORIZED_SESSION);
 				}
-
-				// Verify membership and permission
-				await checkOrgApiKeyPermission(ctx, userId, orgId, "create");
-
-				referenceId = orgId;
+				await checkOrgApiKeyPermission(ctx, userId, organizationId, "create");
+				referenceId = organizationId;
+			} else if (isClientRequest) {
+				if (!session?.user.id) {
+					throw APIError.from("UNAUTHORIZED", ERROR_CODES.UNAUTHORIZED_SESSION);
+				}
+				referenceId = session.user.id;
 			} else {
-				// User-owned API keys (default)
-				if (isClientRequest) {
-					if (!session?.user.id) {
-						const msg = ERROR_CODES.UNAUTHORIZED_SESSION;
-						throw APIError.from("UNAUTHORIZED", msg);
-					}
-					referenceId = session.user.id;
-				} else {
-					const ctxUserId = ctx.body.userId;
-					const sessionUserId = session?.user.id;
-					if (!sessionUserId && !ctxUserId) {
-						const msg = ERROR_CODES.UNAUTHORIZED_SESSION;
-						throw APIError.from("UNAUTHORIZED", msg);
-					}
-					// ensures no mismatching user IDs between session headers and request body
-					if (session && ctxUserId && sessionUserId !== ctxUserId) {
-						const msg = ERROR_CODES.UNAUTHORIZED_SESSION;
-						throw APIError.from("UNAUTHORIZED", msg);
-					}
-					referenceId = (sessionUserId || ctxUserId) as string;
+				const userId = ctx.body.userId;
+				if (!session?.user.id && !userId) {
+					throw APIError.from("UNAUTHORIZED", ERROR_CODES.UNAUTHORIZED_SESSION);
 				}
-			}
-
-			// if metadata is defined, than check that it's an object.
-			if (metadata) {
-				if (opts.enableMetadata === false) {
-					throw APIError.from("BAD_REQUEST", ERROR_CODES.METADATA_DISABLED);
+				if (session && userId && session.user.id !== userId) {
+					throw APIError.from("UNAUTHORIZED", ERROR_CODES.UNAUTHORIZED_SESSION);
 				}
-				if (typeof metadata !== "object") {
-					throw APIError.from("BAD_REQUEST", ERROR_CODES.INVALID_METADATA_TYPE);
-				}
+				referenceId = session?.user.id ?? userId!;
 			}
 
-			// make sure that if they pass a refill amount, they also pass a refill interval
-			if (refillAmount && !refillInterval) {
-				const msg = ERROR_CODES.REFILL_AMOUNT_AND_INTERVAL_REQUIRED;
-				throw APIError.from("BAD_REQUEST", msg);
-			}
-			// make sure that if they pass a refill interval, they also pass a refill amount
-			if (refillInterval && !refillAmount) {
-				const msg = ERROR_CODES.REFILL_INTERVAL_AND_AMOUNT_REQUIRED;
-				throw APIError.from("BAD_REQUEST", msg);
-			}
-
-			if (expiresIn) {
-				if (opts.keyExpiration.disableCustomExpiresTime === true) {
-					const msg = ERROR_CODES.KEY_DISABLED_EXPIRATION;
-					throw APIError.from("BAD_REQUEST", msg);
-				}
-
-				const expiresIn_in_days = expiresIn / (60 * 60 * 24);
-
-				if (opts.keyExpiration.minExpiresIn > expiresIn_in_days) {
-					const msg = ERROR_CODES.EXPIRES_IN_IS_TOO_SMALL;
-					throw APIError.from("BAD_REQUEST", msg);
-				} else if (opts.keyExpiration.maxExpiresIn < expiresIn_in_days) {
-					const msg = ERROR_CODES.EXPIRES_IN_IS_TOO_LARGE;
-					throw APIError.from("BAD_REQUEST", msg);
-				}
-			}
-			if (prefix) {
-				if (prefix.length < opts.minimumPrefixLength) {
-					throw APIError.from("BAD_REQUEST", ERROR_CODES.INVALID_PREFIX_LENGTH);
-				}
-				if (prefix.length > opts.maximumPrefixLength) {
-					throw APIError.from("BAD_REQUEST", ERROR_CODES.INVALID_PREFIX_LENGTH);
-				}
-			}
-
-			if (name) {
-				if (name.length < opts.minimumNameLength) {
-					throw APIError.from("BAD_REQUEST", ERROR_CODES.INVALID_NAME_LENGTH);
-				}
-				if (name.length > opts.maximumNameLength) {
-					throw APIError.from("BAD_REQUEST", ERROR_CODES.INVALID_NAME_LENGTH);
-				}
-			} else if (opts.requireName) {
-				throw APIError.from("BAD_REQUEST", ERROR_CODES.NAME_REQUIRED);
-			}
-
-			deleteAllExpiredApiKeys(ctx.context);
-
-			const key = await keyGenerator({
-				length: opts.defaultKeyLength,
-				prefix: prefix || opts.defaultPrefix,
-			});
-
-			const hashed = opts.disableKeyHashing ? key : await defaultKeyHasher(key);
-
-			let start: string | null = null;
-
-			if (opts.startingCharactersConfig.shouldStore) {
-				start = key.substring(
-					0,
-					opts.startingCharactersConfig.charactersLength,
-				);
-			}
-
-			const defaultPermissions = opts.permissions?.defaultPermissions
-				? typeof opts.permissions.defaultPermissions === "function"
-					? await opts.permissions.defaultPermissions(referenceId, ctx)
-					: opts.permissions.defaultPermissions
-				: undefined;
-			const permissionsToApply = permissions
-				? JSON.stringify(permissions)
-				: defaultPermissions
-					? JSON.stringify(defaultPermissions)
-					: undefined;
-
-			const resolvedConfigId = opts.configId ?? "default";
-
-			const data: Omit<ApiKey, "id"> = {
-				configId: resolvedConfigId,
-				createdAt: new Date(),
-				updatedAt: new Date(),
-				name: name ?? null,
-				prefix: prefix ?? opts.defaultPrefix ?? null,
-				start: start,
-				key: hashed,
-				enabled: true,
-				expiresAt: expiresIn
-					? getDate(expiresIn, "sec")
-					: opts.keyExpiration.defaultExpiresIn
-						? getDate(opts.keyExpiration.defaultExpiresIn, "sec")
-						: null,
-				referenceId: referenceId,
-				lastRefillAt: null,
-				lastRequest: null,
-				metadata: null,
-				rateLimitMax: rateLimitMax ?? opts.rateLimit.maxRequests ?? null,
-				rateLimitTimeWindow:
-					rateLimitTimeWindow ?? opts.rateLimit.timeWindow ?? null,
-				remaining:
-					remaining === null ? remaining : (remaining ?? refillAmount ?? null),
-				refillAmount: refillAmount ?? null,
-				refillInterval: refillInterval ?? null,
-				rateLimitEnabled:
-					rateLimitEnabled === undefined
-						? (opts.rateLimit.enabled ?? true)
-						: rateLimitEnabled,
-				requestCount: 0,
-				//@ts-expect-error - we intentionally save the permissions as string on DB.
-				permissions: permissionsToApply,
-			};
-
-			if (metadata) {
-				// The adapter will automatically apply the schema transform to stringify
-				data.metadata = metadata;
-			}
-
-			let apiKey: ApiKey;
-
-			if (opts.storage === "secondary-storage" && opts.fallbackToDatabase) {
-				apiKey = await ctx.context.adapter.create<Omit<ApiKey, "id">, ApiKey>({
-					model: API_KEY_TABLE_NAME,
-					data: data,
-				});
-				await setApiKey(ctx, apiKey, opts);
-			} else if (opts.storage === "secondary-storage") {
-				const generatedId = ctx.context.generateId({
-					model: API_KEY_TABLE_NAME,
-				});
-				const id = generatedId || generateId();
-				apiKey = {
-					...data,
-					id,
-				} as ApiKey;
-				await setApiKey(ctx, apiKey, opts);
-			} else {
-				apiKey = await ctx.context.adapter.create<Omit<ApiKey, "id">, ApiKey>({
-					model: API_KEY_TABLE_NAME,
-					data: data,
-				});
-			}
-
-			return ctx.json({
-				...(apiKey as ApiKey),
-				key: key,
-				metadata: metadata ?? null,
-				permissions: apiKey.permissions
-					? safeJSONParse(apiKey.permissions)
-					: null,
-			});
+			const result = await operations.create(
+				ctx,
+				{
+					referenceId,
+					configId,
+					name,
+					expiresIn,
+					prefix,
+					remaining,
+					metadata,
+					refillAmount,
+					refillInterval,
+					permissions,
+					rateLimitMax,
+					rateLimitTimeWindow,
+					rateLimitEnabled,
+				},
+				async (resolvedReferenceId, resolvedConfiguration) => {
+					const resolver =
+						resolvedConfiguration.permissions?.defaultPermissions;
+					if (typeof resolver !== "function") return undefined;
+					return await resolver(resolvedReferenceId, ctx);
+				},
+			);
+			return ctx.json(result);
 		},
 	);
 }

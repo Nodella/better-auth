@@ -51,6 +51,13 @@ describe("organization server API", async () => {
 			organizationId: created.organization.id,
 			name: "Server Org",
 		});
+		await expect(
+			auth.server.organization.addMember({
+				organizationId: created.organization.id,
+				userId: "missing-user",
+				role: "member",
+			}),
+		).rejects.toMatchObject({ status: "NOT_FOUND" });
 
 		const listedForOwner = await auth.server.organization.listForUser({
 			userId: owner.user.id,

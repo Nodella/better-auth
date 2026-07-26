@@ -58,6 +58,19 @@ describe("listMembers", async () => {
 			},
 		});
 	}
+
+	it("keeps the HTTP missing-user response as bad request", async () => {
+		await expect(
+			auth.api.addMember({
+				body: {
+					organizationId: org.data?.id as string,
+					userId: "missing-user",
+					role: "member",
+				},
+			}),
+		).rejects.toMatchObject({ status: "BAD_REQUEST" });
+	});
+
 	it("should return all members", async () => {
 		await client.organization.setActive({
 			organizationId: org.data?.id as string,

@@ -15,7 +15,7 @@ const fixturesDir = fileURLToPath(new URL("./fixtures", import.meta.url));
 ].forEach(({ dir, skip }) => {
 	test(`typecheck ${dir}`, { skip }, () => {
 		const cwd = resolve(fixturesDir, dir);
-		const output = spawnSync("pnpm", ["run", "typecheck"], {
+		const output = spawnSync("bun", ["run", "typecheck"], {
 			stdio: "inherit",
 			cwd,
 			timeout: 10 * 1000, // 10 seconds

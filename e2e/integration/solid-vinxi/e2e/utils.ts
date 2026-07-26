@@ -24,7 +24,7 @@ export function setup() {
 	return {
 		ref,
 		start: async () => {
-			clientChild = spawn("pnpm", ["run", "dev"], {
+			clientChild = spawn("bun", ["run", "dev"], {
 				cwd: root,
 				stdio: "pipe",
 				env: {

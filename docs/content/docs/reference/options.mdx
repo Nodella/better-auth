@@ -76,6 +76,9 @@ For deployment patterns and end-to-end examples, see the [Dynamic Base URL guide
 
 Run Better Auth without requiring an HTTP-facing `baseURL`.
 
+See the [Headless Server API guide](/docs/guides/headless-server-api) for the
+trust model, complete plugin namespaces, and multi-instance behavior.
+
 Use this when the auth instance is used from trusted server-side code, such as workers, queues, scheduled jobs, or internal services, and you do not mount the Better Auth HTTP handler.
 
 ```ts
@@ -116,6 +119,16 @@ await auth.server.admin.setRole({
 	role: "admin",
 })
 ```
+
+Configured plugins add typed namespaces such as `auth.server.admin`,
+`auth.server.organization`, `auth.server.username`, and `auth.server.apiKey`.
+Every method in these namespaces runs against the auth instance's adapter and
+shared durable storage. None receives or synthesizes request headers, cookies,
+an endpoint context, or an ambient actor session.
+
+When several auth instances share the same database, their server operations see
+the same state. Secondary-storage-only plugins may have stricter consistency
+requirements; follow each plugin's storage guidance for multi-instance writes.
 
 URL-generating flows such as OAuth callbacks, magic links, email verification, and password reset links still need a public URL when used.
 

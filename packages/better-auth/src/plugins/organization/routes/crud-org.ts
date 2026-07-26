@@ -350,7 +350,7 @@ export const updateOrganization = <O extends OrganizationOptions>(
 			const updatedOrg = await bindOrganizationOperations(
 				ctx.context.orgOptions as O,
 				ctx.context,
-				{ session, endpointContext: ctx },
+				{ session, endpointContext: ctx, member },
 			).updateOrganization({
 				organizationId,
 				userId: session.user.id,
@@ -455,6 +455,7 @@ export const deleteOrganization = <O extends OrganizationOptions>(
 			const org = await bindOrganizationOperations(options, ctx.context, {
 				session,
 				endpointContext: ctx,
+				member,
 			}).deleteOrganization({
 				organizationId,
 				userId: session.user.id,

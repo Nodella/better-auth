@@ -85,6 +85,39 @@ The API Key plugin allows you to create and manage API keys for your application
 
 You can view the [API Key plugin options](/docs/plugins/api-key/reference#api-key-plugin-options).
 
+### Headless server usage
+
+Trusted workers, queues, and internal services can manage keys through
+`auth.server.apiKey` without headers, cookies, a request, or a session:
+
+```ts title="worker.ts"
+const created = await auth.server.apiKey.create({
+  referenceId: userId,
+  name: "worker key",
+  permissions: { jobs: ["run"] },
+})
+
+const key = await auth.server.apiKey.get({ id: created.id })
+const keys = await auth.server.apiKey.list({ referenceId: userId })
+
+await auth.server.apiKey.update({
+  id: created.id,
+  enabled: false,
+})
+
+const result = await auth.server.apiKey.verify({ key: created.key })
+await auth.server.apiKey.delete({ id: created.id })
+```
+
+The namespace also exposes `deleteExpired()`. All methods are trusted internal
+operations: they do not perform actor, membership, or session permission checks.
+For organization-owned keys, pass the organization ID as `referenceId` and use
+`referenceType: "organization"` when listing across configurations.
+
+Request-scoped `customAPIKeyValidator` and functional
+`permissions.defaultPermissions` callbacks are never called headlessly. Configure
+their request-independent equivalents under [`server`](/docs/plugins/api-key/reference#api-key-plugin-options).
+
 ### Create an API key
 
 <APIMethod path="/api-key/create" method="POST" serverOnlyNote="If you're creating an API key on the server, without access to headers, you must pass the `userId` property (for user-owned keys). For organization-owned keys, pass the `organizationId` together with a `userId` that has permission to create keys in that organization." clientOnlyNote="You can adjust more specific API key configurations by using the server method instead.">

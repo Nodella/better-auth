@@ -12,9 +12,6 @@
     'dependencies',
   ],
   rangeStrategy: 'bump',
-  postUpdateOptions: [
-    'pnpmDedupe',
-  ],
   ignorePaths: [
     '**/node_modules/**',
   ],
@@ -41,6 +38,5 @@
     'drizzle-orm',
     'node',
     'npm',
-    'pnpm',
   ],
 }

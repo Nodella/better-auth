@@ -20,10 +20,10 @@ The main website and documentation for [better-auth.com](https://better-auth.com
 
 ```bash
 # install
-pnpm install
+bun install
 
 # develop
-pnpm dev
+bun run dev
 ```
 
 Open **[localhost:3000](http://localhost:3000)** to preview.
@@ -65,8 +65,8 @@ Open **[localhost:3000](http://localhost:3000)** to preview.
 ## Scripts
 
 ```bash
-pnpm dev          # Start dev server (Turbopack)
-pnpm build        # Production build
-pnpm start        # Serve production build
-pnpm lint:fix     # Lint & auto-fix with Biome
+bun run dev          # Start dev server (Turbopack)
+bun run build        # Production build
+bun run start        # Serve production build
+bun run lint:fix     # Lint & auto-fix with Biome
 ```
