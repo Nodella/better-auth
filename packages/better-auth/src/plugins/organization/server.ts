@@ -4,13 +4,18 @@ import {
 	runWithTransaction,
 } from "@better-auth/core/context";
 import type { WhereOperator } from "@better-auth/core/db/adapter";
-import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
+import {
+	APIError,
+	BASE_ERROR_CODES,
+	BetterAuthError,
+} from "@better-auth/core/error";
 import * as z from "zod";
 import type { Session, User } from "../../types";
 import { getDate } from "../../utils/date";
 import { defaultRoles } from "./access";
-import { getOrgAdapter, resolveMaximumMembersPerTeam } from "./adapter";
+import { getOrgAdapter } from "./adapter";
 import { ORGANIZATION_ERROR_CODES } from "./error-codes";
+import { parseRoleList } from "./roles";
 import type {
 	InferInvitation,
 	InferMember,
@@ -239,10 +244,6 @@ export type OrganizationServerPlugin<O extends OrganizationOptions> = {
 	) => { organization: OrganizationServerAPI<O> };
 };
 
-function parseRoles(roles: string | string[]): string {
-	return Array.isArray(roles) ? roles.join(",") : roles;
-}
-
 function asHookUser(user: User): ServerUser {
 	return user as ServerUser;
 }
@@ -306,11 +307,10 @@ async function validateRoles<O extends OrganizationOptions>(
 	organizationId: string,
 	role: string | string[],
 ): Promise<string> {
-	const roles = parseRoles(role);
-	const rolesArray = roles
-		.split(",")
-		.map((item) => item.trim())
-		.filter(Boolean);
+	// Validate and store the same normalized list, so a padded role name can never
+	// pass a check in one form and be saved in another.
+	const rolesArray = parseRoleList(role);
+	const roles = rolesArray.join(",");
 	const staticRoles = new Set([
 		...Object.keys(defaultRoles),
 		...Object.keys(options.roles || {}),
@@ -335,12 +335,36 @@ async function validateRoles<O extends OrganizationOptions>(
 			return roles;
 		}
 		throw new APIError("BAD_REQUEST", {
+			code: ORGANIZATION_ERROR_CODES.ROLE_NOT_FOUND.code,
 			message: `${ORGANIZATION_ERROR_CODES.ROLE_NOT_FOUND}: ${stillInvalid.join(", ")}`,
 		});
 	}
 	throw new APIError("BAD_REQUEST", {
+		code: ORGANIZATION_ERROR_CODES.ROLE_NOT_FOUND.code,
 		message: `${ORGANIZATION_ERROR_CODES.ROLE_NOT_FOUND}: ${unknownRoles.join(", ")}`,
 	});
+}
+
+/**
+ * Resolves the per-team member cap. Fails closed when the cap is a function and
+ * no session is available to evaluate it, so a trusted server call can never
+ * silently bypass the limit.
+ */
+async function resolveMaximumMembersPerTeam(
+	teams: OrganizationOptions["teams"],
+	operationContext: OrganizationOperationContext,
+	input: { teamId: string; organizationId: string },
+): Promise<number | undefined> {
+	const maximumMembersPerTeam = teams?.maximumMembersPerTeam;
+	if (typeof maximumMembersPerTeam !== "function") return maximumMembersPerTeam;
+	const { session, endpointContext } = operationContext;
+	if (!session) {
+		if (endpointContext) throw APIError.fromStatus("UNAUTHORIZED");
+		throw new BetterAuthError(
+			"`teams.maximumMembersPerTeam` is configured as a function but no session is available to evaluate it. Provide a session-bearing request or configure a numeric limit.",
+		);
+	}
+	return await maximumMembersPerTeam({ ...input, session });
 }
 
 async function requireOrganization<O extends OrganizationOptions>(
@@ -642,17 +666,38 @@ export function createOrganizationOperations<O extends OrganizationOptions>(
 					? await resolveOperationUser(ctx, userId, operationContext)
 					: undefined;
 				if (user && options.organizationHooks?.beforeDeleteOrganization) {
-					await options.organizationHooks.beforeDeleteOrganization({
-						organization: asHookOrganization(organization),
-						user: asHookUser(user),
-					});
+					await options.organizationHooks.beforeDeleteOrganization(
+						{
+							organization: asHookOrganization(organization),
+							user: asHookUser(user),
+						},
+						operationContext.endpointContext,
+					);
 				}
 				await adapter.deleteOrganization(organizationId);
+				// Only once the delete went through: a rejecting hook must leave the
+				// caller's active organization in place.
+				const { session, endpointContext } = operationContext;
+				if (
+					session &&
+					endpointContext &&
+					"activeOrganizationId" in session.session &&
+					session.session.activeOrganizationId === organizationId
+				) {
+					await adapter.setActiveOrganization(
+						session.session.token,
+						null,
+						endpointContext,
+					);
+				}
 				if (user && options.organizationHooks?.afterDeleteOrganization) {
-					await options.organizationHooks.afterDeleteOrganization({
-						organization: asHookOrganization(organization),
-						user: asHookUser(user),
-					});
+					await options.organizationHooks.afterDeleteOrganization(
+						{
+							organization: asHookOrganization(organization),
+							user: asHookUser(user),
+						},
+						operationContext.endpointContext,
+					);
 				}
 				return organization;
 			});
@@ -739,36 +784,38 @@ export function createOrganizationOperations<O extends OrganizationOptions>(
 					}
 				}
 
+				const member = await adapter.createMember(memberData);
 				if (teamId) {
-					const maximumMembersPerTeam = await resolveMaximumMembersPerTeam(
-						options.teams,
-						{
-							teamId,
-							organizationId,
-							session: operationContext.session ?? null,
-						},
-					);
-					if (maximumMembersPerTeam !== undefined) {
-						const result = await adapter.addTeamMemberWithLimit({
-							teamId,
-							userId,
-							maximumMembersPerTeam,
-						});
-						if (result.status === "limitReached") {
-							throw APIError.from(
-								"FORBIDDEN",
-								ORGANIZATION_ERROR_CODES.TEAM_MEMBER_LIMIT_REACHED,
-							);
+					try {
+						const maximumMembersPerTeam = await resolveMaximumMembersPerTeam(
+							options.teams,
+							operationContext,
+							{ teamId, organizationId },
+						);
+						if (maximumMembersPerTeam !== undefined) {
+							const result = await adapter.addTeamMemberWithLimit({
+								teamId,
+								userId,
+								maximumMembersPerTeam,
+							});
+							if (result.status === "limitReached") {
+								throw APIError.from(
+									"FORBIDDEN",
+									ORGANIZATION_ERROR_CODES.TEAM_MEMBER_LIMIT_REACHED,
+								);
+							}
+						} else {
+							await adapter.findOrCreateTeamMember({ teamId, userId });
 						}
-					} else {
-						await adapter.findOrCreateTeamMember({
-							teamId,
+					} catch (error) {
+						await adapter.deleteMember({
+							memberId: member.id,
+							organizationId,
 							userId,
 						});
+						throw error;
 					}
 				}
-
-				const member = await adapter.createMember(memberData);
 				if (options.organizationHooks?.afterAddMember) {
 					await options.organizationHooks.afterAddMember({
 						member: asHookMember(member),
@@ -942,6 +989,12 @@ export function createOrganizationOperations<O extends OrganizationOptions>(
 					);
 				};
 				const roles = await validateRoles(ctx, options, organizationId, role);
+				if (!roles) {
+					throw APIError.from(
+						"BAD_REQUEST",
+						ORGANIZATION_ERROR_CODES.ROLE_NOT_FOUND,
+					);
+				}
 				const alreadyMember = await adapter.findMemberByEmail({
 					email: normalizedEmail,
 					organizationId,
@@ -968,6 +1021,20 @@ export function createOrganizationOperations<O extends OrganizationOptions>(
 				}
 				if (pendingInvitations.length && resend) {
 					const existingInvitation = pendingInvitations[0]!;
+					// Resending keeps the stored role, so an HTTP caller needs the creator
+					// role to resend an invitation that grants it. Trusted server calls
+					// carry no session and are not permission checked.
+					const creatorRole = options.creatorRole || "owner";
+					if (
+						operationContext.session &&
+						!parseRoleList(member.role).includes(creatorRole) &&
+						parseRoleList(existingInvitation.role).includes(creatorRole)
+					) {
+						throw APIError.from(
+							"FORBIDDEN",
+							ORGANIZATION_ERROR_CODES.YOU_ARE_NOT_ALLOWED_TO_INVITE_USER_WITH_THIS_ROLE,
+						);
+					}
 					const expiresAt = getDate(
 						options.invitationExpiresIn || 60 * 60 * 48,
 						"sec",
@@ -1043,11 +1110,8 @@ export function createOrganizationOperations<O extends OrganizationOptions>(
 					}
 					const maximumMembersPerTeam = await resolveMaximumMembersPerTeam(
 						options.teams,
-						{
-							teamId: requestedTeamId,
-							organizationId,
-							session: operationContext.session ?? null,
-						},
+						operationContext,
+						{ teamId: requestedTeamId, organizationId },
 					);
 					if (
 						maximumMembersPerTeam !== undefined &&

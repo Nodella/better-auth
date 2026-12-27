@@ -7,11 +7,15 @@ import { getSessionFromCtx } from "../../../api/routes";
 import { setSessionCookie } from "../../../cookies";
 import type { InferAdditionalFieldsFromPluginOptions } from "../../../db";
 import { toZodSchema } from "../../../db";
-import { getOrgAdapter, resolveMaximumMembersPerTeam } from "../adapter";
+import { getOrgAdapter } from "../adapter";
 import { orgMiddleware, orgSessionMiddleware } from "../call";
 import { ORGANIZATION_ERROR_CODES } from "../error-codes";
-import { hasPermission } from "../has-permission";
-import { parseRoles } from "../organization";
+import {
+	canViewInvitations,
+	hasPermission,
+	withoutCreatorRoleInvitations,
+} from "../has-permission";
+import { parseRoleList, parseRoles } from "../roles";
 import type { InferOrganizationRolesFromOption, Invitation } from "../schema";
 import { bindOrganizationOperations } from "../server";
 import type { OrganizationOptions } from "../types";
@@ -270,14 +274,11 @@ export const createInvitation = <O extends OrganizationOptions>(option: O) => {
 
 			const creatorRole = ctx.context.orgOptions.creatorRole || "owner";
 
-			const roles = parseRoles(ctx.body.role);
+			const rolesArray = parseRoleList(ctx.body.role);
 
 			if (
-				!member.role
-					.split(",")
-					.map((r) => r.trim())
-					.includes(creatorRole) &&
-				roles.split(",").includes(creatorRole)
+				!parseRoleList(member.role).includes(creatorRole) &&
+				rolesArray.includes(creatorRole)
 			) {
 				throw APIError.from(
 					"FORBIDDEN",
@@ -481,15 +482,20 @@ export const acceptInvitation = <O extends OrganizationOptions>(options: O) =>
 							);
 						}
 
-						const maximumMembersPerTeam = await resolveMaximumMembersPerTeam(
-							ctx.context.orgOptions.teams,
-							{
-								teamId,
-								organizationId: acceptedI.organizationId,
-								session,
-							},
-						);
-						if (maximumMembersPerTeam !== undefined) {
+						if (
+							typeof ctx.context.orgOptions.teams.maximumMembersPerTeam !==
+							"undefined"
+						) {
+							const maximumMembersPerTeam =
+								typeof ctx.context.orgOptions.teams.maximumMembersPerTeam ===
+								"function"
+									? await ctx.context.orgOptions.teams.maximumMembersPerTeam({
+											teamId,
+											session: session,
+											organizationId: acceptedI.organizationId,
+										})
+									: ctx.context.orgOptions.teams.maximumMembersPerTeam;
+
 							const result = await adapter.addTeamMemberWithLimit({
 								teamId,
 								userId: session.user.id,
@@ -524,10 +530,12 @@ export const acceptInvitation = <O extends OrganizationOptions>(options: O) =>
 					}
 				}
 
+				// Normalize again on accept so invitations that were stored before
+				// roles were trimmed on create cannot produce a padded member role.
 				const createdMember = await adapter.createMember({
 					organizationId: acceptedI.organizationId,
 					userId: session.user.id,
-					role: acceptedI.role,
+					role: parseRoles(acceptedI.role),
 					createdAt: new Date(),
 				});
 
@@ -544,6 +552,7 @@ export const acceptInvitation = <O extends OrganizationOptions>(options: O) =>
 				await adapter.updateInvitation({
 					invitationId: ctx.body.invitationId,
 					status: "pending",
+					fromStatus: "accepted",
 				});
 				throw error;
 			});
@@ -861,9 +870,10 @@ export const getInvitation = <O extends OrganizationOptions>(options: O) =>
 				invitation.status !== "pending" ||
 				invitation.expiresAt < new Date()
 			) {
-				throw APIError.fromStatus("BAD_REQUEST", {
-					message: "Invitation not found!",
-				});
+				throw APIError.from(
+					"BAD_REQUEST",
+					ORGANIZATION_ERROR_CODES.INVITATION_NOT_FOUND,
+				);
 			}
 			if (invitation.email.toLowerCase() !== session.user.email.toLowerCase()) {
 				throw APIError.from(
@@ -960,12 +970,31 @@ export const listInvitations = <O extends OrganizationOptions>(options: O) =>
 					message: "You are not a member of this organization",
 				});
 			}
+			const canList = await canViewInvitations(
+				{
+					role: isMember.role,
+					options: ctx.context.orgOptions,
+					organizationId: orgId,
+				},
+				ctx,
+			);
+			if (!canList) {
+				throw APIError.from(
+					"FORBIDDEN",
+					ORGANIZATION_ERROR_CODES.YOU_ARE_NOT_ALLOWED_TO_LIST_INVITATIONS,
+				);
+			}
 			const { invitations } = await bindOrganizationOperations(
 				options,
 				ctx.context,
 				{ session, endpointContext: ctx },
 			).listInvitations({ organizationId: orgId });
-			return ctx.json(invitations);
+			return ctx.json(
+				withoutCreatorRoleInvitations(invitations, {
+					role: isMember.role,
+					options: ctx.context.orgOptions,
+				}),
+			);
 		},
 	);
 

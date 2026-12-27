@@ -1,4 +1,5 @@
 import type { AuthContext, BetterAuthOptions } from "@better-auth/core";
+import { runWithTransaction } from "@better-auth/core/context";
 import type { Session, User } from "@better-auth/core/db";
 import type { Where, WhereOperator } from "@better-auth/core/db/adapter";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
@@ -126,13 +127,17 @@ async function requireUser(ctx: AuthContext, userId: string) {
 	return user;
 }
 
-async function validatePassword(ctx: AuthContext, password: string) {
-	const minPasswordLength = ctx.password.config.minPasswordLength;
-	if (password.length < minPasswordLength) {
+function validatePassword(
+	ctx: AuthContext,
+	password: string,
+	enforceMinimum = true,
+) {
+	const { minPasswordLength, maxPasswordLength } = ctx.password.config;
+	if (enforceMinimum && password.length < minPasswordLength) {
 		ctx.logger.warn("Password is too short");
 		throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.PASSWORD_TOO_SHORT);
 	}
-	const maxPasswordLength = ctx.password.config.maxPasswordLength;
+	// Always enforced: hashing an unbounded password is a denial-of-service vector.
 	if (password.length > maxPasswordLength) {
 		ctx.logger.warn("Password is too long");
 		throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.PASSWORD_TOO_LONG);
@@ -143,17 +148,12 @@ async function setCredentialPassword(
 	ctx: AuthContext,
 	userId: string,
 	password: string,
-	validate = true,
 ) {
-	if (validate) {
-		await validatePassword(ctx, password);
-	}
+	validatePassword(ctx, password);
 	await requireUser(ctx, userId);
 	const hashedPassword = await ctx.password.hash(password);
-	const accounts = await ctx.internalAdapter.findAccounts(userId);
-	const credentialAccount = accounts.find(
-		(account) => account.providerId === "credential",
-	);
+	const credentialAccount =
+		await ctx.internalAdapter.findCredentialAccount(userId);
 	if (credentialAccount) {
 		await ctx.internalAdapter.updatePassword(userId, hashedPassword);
 		return;
@@ -187,7 +187,9 @@ export type AdminServerAPI<
 	listUserSessions: (
 		input: UserIdInput,
 	) => Promise<{ sessions: ServerSession<Options>[] }>;
-	revokeUserSession: (input: RevokeUserSessionInput) => Promise<ServerSuccess>;
+	revokeUserSession: (
+		input: RevokeUserSessionInput,
+	) => Promise<{ success: boolean }>;
 	revokeUserSessions: (input: UserIdInput) => Promise<ServerSuccess>;
 	removeUser: (input: UserIdInput) => Promise<ServerSuccess>;
 	setUserPassword: (input: SetUserPasswordInput) => Promise<ServerStatus>;
@@ -225,6 +227,13 @@ export function createAdminOperations<
 				if (!z.email().safeParse(normalizedEmail).success) {
 					throw APIError.from("BAD_REQUEST", BASE_ERROR_CODES.INVALID_EMAIL);
 				}
+				if (password) {
+					validatePassword(
+						ctx,
+						password,
+						operationOptions.validateCreatePassword ?? true,
+					);
+				}
 				const existingUser =
 					await ctx.internalAdapter.findUserByEmail(normalizedEmail);
 				if (existingUser) {
@@ -234,26 +243,36 @@ export function createAdminOperations<
 					);
 				}
 
-				const user = await ctx.internalAdapter.createUser<UserWithRole>({
-					...userData,
-					email: normalizedEmail,
-					name,
-					role: parsedRole ?? opts.defaultRole ?? "user",
+				// Hash before creating the user so a hasher rejection leaves no orphan user.
+				const hashedPassword = password
+					? await ctx.password.hash(password)
+					: undefined;
+				const user = await runWithTransaction(ctx.adapter, async () => {
+					const user = await ctx.internalAdapter.createUser<UserWithRole>(
+						{
+							...userData,
+							email: normalizedEmail,
+							name,
+							role: parsedRole ?? opts.defaultRole ?? "user",
+						},
+						{ method: "admin" },
+					);
+					if (!user) {
+						throw APIError.from(
+							"INTERNAL_SERVER_ERROR",
+							ADMIN_ERROR_CODES.FAILED_TO_CREATE_USER,
+						);
+					}
+					if (hashedPassword !== undefined) {
+						await ctx.internalAdapter.linkAccount({
+							providerId: "credential",
+							accountId: user.id,
+							password: hashedPassword,
+							userId: user.id,
+						});
+					}
+					return user;
 				});
-				if (!user) {
-					throw APIError.from(
-						"INTERNAL_SERVER_ERROR",
-						ADMIN_ERROR_CODES.FAILED_TO_CREATE_USER,
-					);
-				}
-				if (password) {
-					await setCredentialPassword(
-						ctx,
-						user.id,
-						password,
-						operationOptions.validateCreatePassword ?? true,
-					);
-				}
 				return {
 					user: parseUserOutput(ctx.options, user) as ServerUser<Options>,
 				};
@@ -317,6 +336,13 @@ export function createAdminOperations<
 						ADMIN_ERROR_CODES.PASSWORD_CANNOT_BE_UPDATED_VIA_UPDATE_USER,
 					);
 				}
+				// The id is the row's primary key and the identity `adminUserIds` checks.
+				if (Object.prototype.hasOwnProperty.call(data, "id")) {
+					throw APIError.from(
+						"BAD_REQUEST",
+						ADMIN_ERROR_CODES.USER_ID_CANNOT_BE_UPDATED,
+					);
+				}
 
 				const updateData = { ...data };
 				if (Object.prototype.hasOwnProperty.call(updateData, "role")) {
@@ -370,11 +396,13 @@ export function createAdminOperations<
 				const user = await ctx.internalAdapter.updateUser(userId, {
 					banned: true,
 					banReason: banReason || opts.defaultBanReason || "No reason",
+					// null (not undefined) so a permanent ban clears any expiration left
+					// over from a previous temporary ban.
 					banExpires: banExpiresIn
 						? getDate(banExpiresIn, "sec")
 						: opts.defaultBanExpiresIn
 							? getDate(opts.defaultBanExpiresIn, "sec")
-							: undefined,
+							: null,
 					updatedAt: new Date(),
 				});
 				await ctx.internalAdapter.deleteUserSessions(userId);
@@ -410,7 +438,8 @@ export function createAdminOperations<
 		revokeUserSession: async ({ sessionToken }) => {
 			return await run(async (ctx) => {
 				await ctx.internalAdapter.deleteSession(sessionToken);
-				return { success: true };
+				const remaining = await ctx.internalAdapter.findSession(sessionToken);
+				return { success: !remaining };
 			});
 		},
 		revokeUserSessions: async ({ userId }) => {
@@ -422,8 +451,15 @@ export function createAdminOperations<
 		removeUser: async ({ userId }) => {
 			return await run(async (ctx) => {
 				await requireUser(ctx, userId);
-				await ctx.internalAdapter.deleteUserSessions(userId);
 				await ctx.internalAdapter.deleteUser(userId);
+				// A `user.delete.before` hook can veto the delete.
+				if (await ctx.internalAdapter.findUserById(userId)) {
+					throw APIError.from(
+						"BAD_REQUEST",
+						BASE_ERROR_CODES.FAILED_TO_DELETE_USER,
+					);
+				}
+				await ctx.internalAdapter.deleteUserSessions(userId);
 				return { success: true };
 			});
 		},

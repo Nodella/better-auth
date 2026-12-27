@@ -13,6 +13,7 @@ import {
 	parseUserOutput,
 } from "../db/schema";
 import type { AdditionalUserFieldsInput } from "../types";
+import { parseStoredScopes } from "../utils/stored-scopes";
 
 type SafeServerAccount<Options extends BetterAuthOptions> = Omit<
 	Account<Options["account"], Options["plugins"]>,
@@ -257,6 +258,13 @@ export function createBetterAuthServerAPI<Options extends BetterAuthOptions>(
 					await beforeDelete(user, undefined);
 				}
 				await ctx.internalAdapter.deleteUser(userId);
+				// A `user.delete.before` hook can veto the delete.
+				if (await ctx.internalAdapter.findUserById(userId)) {
+					throw APIError.from(
+						"BAD_REQUEST",
+						BASE_ERROR_CODES.FAILED_TO_DELETE_USER,
+					);
+				}
 				await ctx.internalAdapter.deleteUserSessions(userId);
 				const afterDelete = ctx.options.user?.deleteUser?.afterDelete;
 				if (afterDelete) {
@@ -272,7 +280,7 @@ export function createBetterAuthServerAPI<Options extends BetterAuthOptions>(
 					const { scope, ...parsed } = parseAccountOutput(ctx.options, account);
 					return {
 						...parsed,
-						scopes: scope?.split(",") || [],
+						scopes: parseStoredScopes(scope),
 					} as SafeServerAccount<Options>;
 				});
 			});
@@ -327,11 +335,7 @@ export function createBetterAuthServerAPI<Options extends BetterAuthOptions>(
 					);
 				}
 
-				const accounts = await ctx.internalAdapter.findAccounts(userId);
-				const account = accounts.find(
-					(account) =>
-						account.providerId === "credential" && Boolean(account.password),
-				);
+				const account = await ctx.internalAdapter.findCredentialAccount(userId);
 				const passwordHash = await ctx.password.hash(newPassword);
 				if (account) {
 					await ctx.internalAdapter.updateAccount(account.id, {
