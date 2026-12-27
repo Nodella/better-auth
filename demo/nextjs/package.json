@@ -2,7 +2,7 @@
   "name": "@better-auth/nextjs-demo",
   "version": "0.1.0",
   "private": true,
-  "packageManager": "bun@1.3.14",
+  "packageManager": "bun@1.5.0",
   "type": "module",
   "scripts": {
     "dev": "next dev",
