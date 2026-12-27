@@ -61,8 +61,10 @@ export async function verifyJWT<T extends JWTPayload = JWTPayload>(
 			);
 		}
 		const { payload } = await jwtVerify(token, cryptoKey, {
-			issuer,
-			audience,
+			// An unresolved base URL is an empty string, which jose 6.3+ treats as
+			// the expected value instead of skipping the check.
+			issuer: issuer || undefined,
+			audience: audience || undefined,
 			algorithms: [alg],
 		});
 
