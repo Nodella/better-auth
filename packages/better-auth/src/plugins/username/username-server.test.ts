@@ -56,4 +56,25 @@ describe("username server API", () => {
 			body: { code: USERNAME_ERROR_CODES.USERNAME_IS_ALREADY_TAKEN.code },
 		});
 	});
+
+	it("does not write displayUsername when the field is disabled", async () => {
+		const { auth } = await getTestInstance(
+			{ plugins: [username({ displayUsername: false })] },
+			{ disableTestUser: true },
+		);
+		const { user } = await auth.api.signUpEmail({
+			body: {
+				email: "no-display@test.com",
+				name: "No Display",
+				password: "password123",
+			},
+		});
+		const updated = await auth.server.username.set({
+			userId: user.id,
+			username: "Plain_User",
+			displayUsername: "Ignored",
+		});
+		expect(updated.username).toBe("plain_user");
+		expect(updated).not.toHaveProperty("displayUsername");
+	});
 });

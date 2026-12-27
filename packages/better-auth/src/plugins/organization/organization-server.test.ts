@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { getTestInstance } from "../../test-utils/test-instance";
 import { organization } from "./organization";
+import type { OrganizationOptions } from "./types";
 
 describe("organization server API", async () => {
 	it("manages organizations, members, invitations, and teams without request headers", async () => {
@@ -186,5 +187,102 @@ describe("organization server API", async () => {
 				organizationId: created.organization.id,
 			}),
 		).toBeNull();
+	});
+
+	const setupOrg = async (options: OrganizationOptions = {}) => {
+		const instance = await getTestInstance(
+			{ plugins: [organization(options)] },
+			{ disableTestUser: true },
+		);
+		const signUp = async (email: string) =>
+			(
+				await instance.auth.api.signUpEmail({
+					body: { email, password: "password123", name: email },
+				})
+			).user;
+		const owner = await signUp("owner@test.com");
+		const { organization: org } =
+			await instance.auth.server.organization.createOrganization({
+				userId: owner.id,
+				name: "Org",
+				slug: "org",
+			});
+		return { ...instance, signUp, owner, org };
+	};
+
+	it("stores the same trimmed role list it validated", async () => {
+		const { auth, signUp, org } = await setupOrg();
+		const user = await signUp("member@test.com");
+		const member = await auth.server.organization.addMember({
+			organizationId: org.id,
+			userId: user.id,
+			role: "member, admin",
+		});
+		expect(member.role).toBe("member,admin");
+		const updated = await auth.server.organization.updateMember({
+			memberId: member.id,
+			role: ["admin", " owner "],
+		});
+		expect(updated.role).toBe("admin,owner");
+	});
+
+	it("removes the new member again when the team is full", async () => {
+		const { auth, signUp, org } = await setupOrg({
+			teams: { enabled: true, maximumMembersPerTeam: 1 },
+		});
+		const user = await signUp("member@test.com");
+		const server = auth.server.organization as unknown as {
+			listTeams: (input: {
+				organizationId: string;
+			}) => Promise<{ teams: { id: string }[] }>;
+		};
+		const { teams } = await server.listTeams({ organizationId: org.id });
+		await expect(
+			auth.server.organization.addMember({
+				organizationId: org.id,
+				userId: user.id,
+				role: "member",
+				teamId: teams[0]!.id,
+			}),
+		).rejects.toMatchObject({ status: "FORBIDDEN" });
+		const { members } = await auth.server.organization.listMembers({
+			organizationId: org.id,
+		});
+		expect(members.map((member) => member.userId)).not.toContain(user.id);
+	});
+
+	it("passes the endpoint context to delete hooks only for HTTP callers", async () => {
+		const paths: (string | undefined)[] = [];
+		const { auth, owner, org, signInWithUser } = await setupOrg({
+			organizationHooks: {
+				beforeDeleteOrganization: async (_data, ctx) => {
+					paths.push(ctx?.path);
+				},
+				afterDeleteOrganization: async (_data, ctx) => {
+					paths.push(ctx?.path);
+				},
+			},
+		});
+		await auth.server.organization.deleteOrganization({
+			organizationId: org.id,
+			userId: owner.id,
+		});
+		expect(paths).toEqual([undefined, undefined]);
+
+		const { organization: second } =
+			await auth.server.organization.createOrganization({
+				userId: owner.id,
+				name: "Second",
+				slug: "second",
+			});
+		const { headers } = await signInWithUser("owner@test.com", "password123");
+		await auth.api.deleteOrganization({
+			headers,
+			body: { organizationId: second.id },
+		});
+		expect(paths.slice(2)).toEqual([
+			"/organization/delete",
+			"/organization/delete",
+		]);
 	});
 });

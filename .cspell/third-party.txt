@@ -46,4 +46,15 @@ encoredev
 korthout
 esac
 elif
-
+zitadel
+anthropics
+nextjs
+botid
+eusend
+workerd
+sendora
+sendlayer
+esbuild
+hono
+picomatch
+systemjs

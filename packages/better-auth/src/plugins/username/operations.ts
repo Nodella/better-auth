@@ -1,4 +1,5 @@
 import type { AuthContext } from "@better-auth/core";
+import { getCurrentAdapter } from "@better-auth/core/context";
 import type { User } from "@better-auth/core/db";
 import { APIError, BASE_ERROR_CODES } from "@better-auth/core/error";
 import type { UsernameOptions } from ".";
@@ -25,6 +26,7 @@ export function createUsernameOperations(
 			: displayUsername;
 	};
 
+	const includeDisplayUsername = options?.displayUsername !== false;
 	const minUsernameLength = options?.minUsernameLength || 3;
 	const maxUsernameLength = options?.maxUsernameLength || 30;
 	const usernameValidator =
@@ -73,7 +75,9 @@ export function createUsernameOperations(
 			throw APIError.from("BAD_REQUEST", validationError);
 		}
 		const normalizedUsername = normalizeUsername(username);
-		const existingUser = await ctx.adapter.findOne<User>({
+		// Reuse an open transaction: a second connection would deadlock on it.
+		const adapter = await getCurrentAdapter(ctx.adapter);
+		const existingUser = await adapter.findOne<User>({
 			model: "user",
 			where: [{ field: "username", value: normalizedUsername }],
 		});
@@ -134,16 +138,18 @@ export function createUsernameOperations(
 			const usernameChanged = user.username !== normalizedUsername;
 			const update = {
 				...(usernameChanged ? { username: normalizedUsername } : {}),
-				...(input.displayUsername !== undefined
-					? {
-							displayUsername:
-								input.displayUsername === null
-									? null
-									: normalizeDisplayUsername(input.displayUsername),
-						}
-					: usernameChanged && !user.displayUsername
-						? { displayUsername: input.username }
-						: {}),
+				...(!includeDisplayUsername
+					? {}
+					: input.displayUsername !== undefined
+						? {
+								displayUsername:
+									input.displayUsername === null
+										? null
+										: normalizeDisplayUsername(input.displayUsername),
+							}
+						: usernameChanged && !user.displayUsername
+							? { displayUsername: input.username }
+							: {}),
 			};
 			if (Object.keys(update).length === 0) return user;
 			return (await ctx.internalAdapter.updateUser(

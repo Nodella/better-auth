@@ -6,11 +6,11 @@ import * as z from "zod";
 import { getSessionFromCtx, sessionMiddleware } from "../../../api";
 import type { InferAdditionalFieldsFromPluginOptions } from "../../../db";
 import { toZodSchema } from "../../../db/to-zod";
-import { defaultRoles } from "../access/statement";
 import { getOrgAdapter } from "../adapter";
 import { orgMiddleware, orgSessionMiddleware } from "../call";
 import { ORGANIZATION_ERROR_CODES } from "../error-codes";
 import { hasPermission } from "../has-permission";
+import { parseRoleList } from "../roles";
 import type {
 	InferMember,
 	InferOrganizationRolesFromOption,
@@ -21,8 +21,7 @@ import type { OrganizationOptions } from "../types";
 
 const baseMemberSchema = z.object({
 	userId: z.coerce.string().meta({
-		description:
-			'The user Id which represents the user to be added as a member. If `null` is provided, then it\'s expected to provide session headers. Eg: "user-id"',
+		description: 'The ID of the user to add as a member. Eg: "user-id"',
 	}),
 	role: z.union([z.string(), z.array(z.string())]).meta({
 		description:
@@ -48,7 +47,7 @@ export const addMember = <O extends OrganizationOptions>(option: O) => {
 		fields: option?.schema?.member?.additionalFields || {},
 		isClientSide: true,
 	});
-	return createAuthEndpoint.serverOnly(
+	return createAuthEndpoint(
 		{
 			method: "POST",
 			body: z.object({
@@ -231,16 +230,11 @@ export const removeMember = <O extends OrganizationOptions>(options: O) =>
 					ORGANIZATION_ERROR_CODES.MEMBER_NOT_FOUND,
 				);
 			}
-			const roles = toBeRemovedMember.role.split(",");
+			const roles = parseRoleList(toBeRemovedMember.role);
 			const creatorRole = ctx.context.orgOptions?.creatorRole || "owner";
 			const isOwner = roles.includes(creatorRole);
 			if (isOwner) {
-				if (
-					!member.role
-						.split(",")
-						.map((r) => r.trim())
-						.includes(creatorRole)
-				) {
+				if (!parseRoleList(member.role).includes(creatorRole)) {
 					throw APIError.from(
 						"BAD_REQUEST",
 						ORGANIZATION_ERROR_CODES.YOU_CANNOT_LEAVE_THE_ORGANIZATION_AS_THE_ONLY_OWNER,
@@ -249,10 +243,9 @@ export const removeMember = <O extends OrganizationOptions>(options: O) =>
 				const { members } = await adapter.listMembers({
 					organizationId: organizationId,
 				});
-				const owners = members.filter((member) => {
-					const roles = member.role.split(",");
-					return roles.includes(creatorRole);
-				});
+				const owners = members.filter((member) =>
+					parseRoleList(member.role).includes(creatorRole),
+				);
 				if (owners.length <= 1) {
 					throw APIError.from(
 						"BAD_REQUEST",
@@ -402,51 +395,10 @@ export const updateMemberRole = <O extends OrganizationOptions>(option: O) =>
 			}
 
 			const adapter = getOrgAdapter(ctx.context, ctx.context.orgOptions);
-			const roleToSet: string[] = (
-				Array.isArray(ctx.body.role) ? ctx.body.role : [ctx.body.role]
-			)
-				.flatMap((role) => role.split(","))
-				.map((role) => role.trim())
-				.filter(Boolean);
+			const roleToSet = parseRoleList(ctx.body.role);
 
 			if (roleToSet.length === 0) {
 				throw APIError.fromStatus("BAD_REQUEST");
-			}
-
-			const validStaticRoles = new Set([
-				...Object.keys(defaultRoles),
-				...Object.keys(ctx.context.orgOptions.roles || {}),
-			]);
-			const unknownRoles = roleToSet.filter(
-				(role) => !validStaticRoles.has(role),
-			);
-			if (unknownRoles.length > 0) {
-				if (ctx.context.orgOptions.dynamicAccessControl?.enabled) {
-					const foundRoles = await ctx.context.adapter.findMany<{
-						role: string;
-					}>({
-						model: "organizationRole",
-						where: [
-							{ field: "organizationId", value: organizationId },
-							{ field: "role", value: unknownRoles, operator: "in" },
-						],
-					});
-					const foundRoleNames = foundRoles.map((r) => r.role);
-					const stillInvalid = unknownRoles.filter(
-						(r) => !foundRoleNames.includes(r),
-					);
-					if (stillInvalid.length > 0) {
-						throw new APIError("BAD_REQUEST", {
-							code: ORGANIZATION_ERROR_CODES.ROLE_NOT_FOUND.code,
-							message: `${ORGANIZATION_ERROR_CODES.ROLE_NOT_FOUND.code}: ${stillInvalid.join(", ")}`,
-						});
-					}
-				} else {
-					throw new APIError("BAD_REQUEST", {
-						code: ORGANIZATION_ERROR_CODES.ROLE_NOT_FOUND.code,
-						message: `${ORGANIZATION_ERROR_CODES.ROLE_NOT_FOUND.code}: ${unknownRoles.join(", ")}`,
-					});
-				}
 			}
 
 			const member = await adapter.findMemberByOrgId({
@@ -485,8 +437,8 @@ export const updateMemberRole = <O extends OrganizationOptions>(option: O) =>
 
 			const creatorRole = ctx.context.orgOptions?.creatorRole || "owner";
 
-			const updatingMemberRoles = member.role.split(",");
-			const toBeUpdatedMemberRoles = toBeUpdatedMember.role.split(",");
+			const updatingMemberRoles = parseRoleList(member.role);
+			const toBeUpdatedMemberRoles = parseRoleList(toBeUpdatedMember.role);
 
 			const isUpdatingCreator = toBeUpdatedMemberRoles.includes(creatorRole);
 			const updaterIsCreator = updatingMemberRoles.includes(creatorRole);
@@ -515,10 +467,9 @@ export const updateMemberRole = <O extends OrganizationOptions>(option: O) =>
 						},
 					],
 				});
-				const owners = members.filter((member: Member) => {
-					const roles = member.role.split(",");
-					return roles.includes(creatorRole);
-				});
+				const owners = members.filter((member: Member) =>
+					parseRoleList(member.role).includes(creatorRole),
+				);
 				if (owners.length <= 1 && !isSettingCreatorRole) {
 					throw APIError.from(
 						"BAD_REQUEST",
@@ -654,7 +605,7 @@ export const leaveOrganization = <O extends OrganizationOptions>(options: O) =>
 				);
 			}
 			const creatorRole = ctx.context.orgOptions?.creatorRole || "owner";
-			const isOwnerLeaving = member.role.split(",").includes(creatorRole);
+			const isOwnerLeaving = parseRoleList(member.role).includes(creatorRole);
 			if (isOwnerLeaving) {
 				const members = await ctx.context.adapter.findMany<Member>({
 					model: "member",
@@ -666,7 +617,7 @@ export const leaveOrganization = <O extends OrganizationOptions>(options: O) =>
 					],
 				});
 				const owners = members.filter((member) =>
-					member.role.split(",").includes(creatorRole),
+					parseRoleList(member.role).includes(creatorRole),
 				);
 				if (owners.length <= 1) {
 					throw APIError.from(
@@ -891,7 +842,7 @@ export const getActiveMemberRole = <O extends OrganizationOptions>(
 				);
 			}
 			if (!ctx.query?.userId) {
-				return ctx.json({
+				return ctx.json<{ role: InferOrganizationRolesFromOption<O> }>({
 					role: isMember.role,
 				});
 			}
@@ -907,8 +858,8 @@ export const getActiveMemberRole = <O extends OrganizationOptions>(
 				);
 			}
 
-			return ctx.json({
-				role: member?.role,
+			return ctx.json<{ role: InferOrganizationRolesFromOption<O> }>({
+				role: member.role,
 			});
 		},
 	);

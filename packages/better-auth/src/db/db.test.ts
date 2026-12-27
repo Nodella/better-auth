@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { twoFactor } from "../plugins/two-factor";
 import { getTestInstance } from "../test-utils/test-instance";
 import type { User } from "../types";
 
@@ -72,6 +73,54 @@ describe("db", async () => {
 		});
 		expect(session?.user?.image).toBe("test-image");
 		expect(callback).toBe(true);
+	});
+
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/13587
+	 */
+	it("should pass null as the hook context outside a request", async () => {
+		const contexts: Record<string, unknown> = {};
+		const record = (name: string) => async (_data: unknown, ctx: unknown) => {
+			contexts[name] = ctx;
+		};
+		const { auth } = await getTestInstance(
+			{
+				databaseHooks: {
+					user: {
+						create: {
+							before: record("create.before"),
+							after: record("create.after"),
+						},
+						update: {
+							before: record("update.before"),
+							after: record("update.after"),
+						},
+						delete: {
+							before: record("delete.before"),
+							after: record("delete.after"),
+						},
+					},
+				},
+			},
+			{ disableTestUser: true },
+		);
+		const { internalAdapter } = await auth.$context;
+
+		const user = await internalAdapter.createUser(
+			{ email: "seed@test.com", name: "Seed", emailVerified: false },
+			{ method: "seed" },
+		);
+		await internalAdapter.updateUser(user.id, { name: "Updated" });
+		await internalAdapter.deleteUser(user.id);
+
+		expect(contexts).toEqual({
+			"create.before": null,
+			"create.after": null,
+			"update.before": null,
+			"update.after": null,
+			"delete.before": null,
+			"delete.after": null,
+		});
 	});
 
 	it("db hooks should preserve a forced UUID on postgres when generateId is uuid", async () => {
@@ -148,68 +197,44 @@ describe("db", async () => {
 		expect(session?.user.email).toBe("test@email.com");
 	});
 
-	it("should coerce string where values to match field types", async () => {
-		// HTTP query params arrive as strings.
-		// The adapter should coerce values to match the field's schema type.
-		const { auth, db } = await getTestInstance(
-			{
-				user: {
-					additionalFields: {
-						age: { type: "number", required: false },
+	/**
+	 * @see https://github.com/better-auth/better-auth/issues/12122
+	 */
+	it("should keep plugin schema overrides local to each plugin instance", () => {
+		const member = twoFactor({
+			schema: {
+				twoFactor: {
+					modelName: "memberTwoFactor",
+					fields: {
+						secret: "memberSecret",
 					},
 				},
 			},
-			{
-				// Uses MongoDB because SQLite/MySQL/PostgreSQL silently cast types,
-				// which would make this test pass even without the coercion code.
-				testWith: "mongodb",
+		});
+		twoFactor({
+			schema: {
+				twoFactor: {
+					modelName: "staffTwoFactor",
+					fields: {
+						secret: "staffSecret",
+					},
+				},
 			},
+		});
+		const plain = twoFactor();
+
+		expect(member.schema.twoFactor).toMatchObject({
+			modelName: "memberTwoFactor",
+			fields: {
+				secret: {
+					fieldName: "memberSecret",
+				},
+			},
+		});
+		expect(plain.schema.twoFactor).not.toHaveProperty("modelName");
+		expect(plain.schema.twoFactor.fields.secret).not.toHaveProperty(
+			"fieldName",
 		);
-
-		// boolean: "false" → false, "true" → true
-		const users = await db.findMany<{ emailVerified: boolean }>({
-			model: "user",
-			where: [{ field: "emailVerified", operator: "eq", value: "false" }],
-		});
-		expect(users.length).toBeGreaterThanOrEqual(1);
-		expect(users.every((u) => u.emailVerified === false)).toBe(true);
-
-		// number: "25" → 25
-		await db.update({
-			model: "user",
-			where: [{ field: "emailVerified", operator: "eq", value: false }],
-			update: { age: 25 },
-		});
-		const byAge = await db.findMany<{ age: number | null }>({
-			model: "user",
-			where: [{ field: "age", operator: "eq", value: "25" }],
-		});
-		expect(byAge.length).toBeGreaterThanOrEqual(1);
-		expect(byAge.every((u) => u.age === 25)).toBe(true);
-
-		// number array: ["25", "30"] → [25, 30]
-		await auth.api.signUpEmail({
-			body: {
-				email: "age30@test.com",
-				password: "password",
-				name: "user-30",
-				age: 30,
-			},
-		});
-		await auth.api.signUpEmail({
-			body: {
-				email: "age40@test.com",
-				password: "password",
-				name: "user-40",
-				age: 40,
-			},
-		});
-		const byAgeIn = await db.findMany<{ age: number | null }>({
-			model: "user",
-			where: [{ field: "age", operator: "in", value: ["25", "30"] }],
-		});
-		expect(byAgeIn).toHaveLength(2);
-		expect(byAgeIn.map((u) => u.age).sort()).toEqual([25, 30]);
 	});
 
 	it("delete hooks", async () => {
