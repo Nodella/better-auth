@@ -37,6 +37,7 @@ type ReleasePackage = {
 	includeSource?: boolean;
 };
 
+const repositoryUrl = "https://github.com/Nodella/better-auth";
 const rootDirectory = join(import.meta.dir, "..");
 const releaseRoot = join(rootDirectory, ".nodella-release");
 
@@ -44,25 +45,25 @@ const releasePackages: ReleasePackage[] = [
 	{
 		sourceDirectory: "packages/core",
 		stagingDirectory: "core",
-		publishedName: "@nodellaai/better-auth-core",
+		publishedName: "@nodella/better-auth-core",
 		includeSource: true,
 	},
 	{
 		sourceDirectory: "packages/better-auth",
 		stagingDirectory: "better-auth",
-		publishedName: "@nodellaai/better-auth",
+		publishedName: "@nodella/better-auth",
 	},
 	{
 		sourceDirectory: "packages/api-key",
 		stagingDirectory: "api-key",
-		publishedName: "@nodellaai/better-auth-api-key",
+		publishedName: "@nodella/better-auth-api-key",
 	},
 ];
 
 const { values } = parseArgs({
 	args: Bun.argv.slice(2),
 	options: {
-		access: { type: "string", default: "restricted" },
+		access: { type: "string", default: "public" },
 		"dry-run": { type: "boolean", default: false },
 		publish: { type: "boolean", default: false },
 		registry: { type: "string" },
@@ -84,16 +85,26 @@ if (values.access !== "public" && values.access !== "restricted") {
 const sourceMainManifest = await readManifest(
 	join(rootDirectory, "packages/better-auth/package.json"),
 );
-const version = values.version ?? `${sourceMainManifest.version}-nodella.1`;
+const upstreamVersion = sourceMainManifest.version;
+const version = values.version ?? createDefaultVersion(upstreamVersion);
 
 if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(version)) {
 	throw new Error(`Invalid release version: ${version}`);
 }
 
+// Better Auth's adapters declare `@better-auth/core: ^<upstream version>` as a
+// peer. A prerelease such as `1.7.32-nodella.1` does not satisfy that range, so
+// package managers warn, fail, or install a second copy of core.
+if (!Bun.semver.satisfies(version, `^${upstreamVersion}`)) {
+	throw new Error(
+		`Release version ${version} must satisfy ^${upstreamVersion}. See NODELLA_RELEASE.md.`,
+	);
+}
+
 const registry =
 	values.registry ??
 	process.env.NPM_CONFIG_REGISTRY ??
-	"https://npm.nodella.dev";
+	"https://registry.npmjs.org";
 
 const rootManifest = JSON.parse(
 	await readFile(join(rootDirectory, "package.json"), "utf8"),
@@ -120,29 +131,51 @@ for (const releasePackage of releasePackages) {
 console.log(`Prepared Nodella packages at ${releaseRoot}`);
 console.log(`Version: ${version}`);
 
-if (values.publish || values["dry-run"]) {
-	for (const releasePackage of releasePackages) {
-		const command = [
-			"bun",
-			"publish",
-			"--access",
-			values.access,
-			"--tag",
-			values.tag,
-			"--registry",
-			registry,
-			"--ignore-scripts",
-			"--no-save",
-		];
+for (const releasePackage of releasePackages) {
+	const stagingDirectory = join(releaseRoot, releasePackage.stagingDirectory);
 
-		if (values["dry-run"]) {
-			command.push("--dry-run");
-		} else {
-			command.push("--tolerate-republish");
-		}
-
-		await run(command, join(releaseRoot, releasePackage.stagingDirectory));
+	if (values["dry-run"]) {
+		// `bun publish --dry-run` needs a registry login. Packing does not, so this
+		// also works in CI on pull requests.
+		await run(
+			["bun", "pm", "pack", "--dry-run", "--ignore-scripts"],
+			stagingDirectory,
+		);
 	}
+
+	if (values.publish) {
+		await run(
+			[
+				"bun",
+				"publish",
+				"--access",
+				values.access,
+				"--tag",
+				values.tag,
+				"--registry",
+				registry,
+				"--ignore-scripts",
+				"--no-save",
+				"--tolerate-republish",
+			],
+			stagingDirectory,
+		);
+	}
+}
+
+/**
+ * Appends a two-digit Nodella release number to the upstream patch version, so
+ * upstream `1.7.32` becomes `1.7.3201`.
+ */
+function createDefaultVersion(upstream: string) {
+	const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(upstream);
+	if (!match) {
+		throw new Error(
+			`Cannot derive a release version from ${upstream}. Pass --version.`,
+		);
+	}
+	const [, major, minor, patch] = match;
+	return `${major}.${minor}.${Number(patch) * 100 + 1}`;
 }
 
 async function stagePackage(releasePackage: ReleasePackage) {
@@ -167,7 +200,10 @@ async function stagePackage(releasePackage: ReleasePackage) {
 
 	await Promise.all([
 		cp(join(rootDirectory, "LICENSE.md"), join(stagingDirectory, "LICENSE.md")),
-		cp(join(rootDirectory, "README.md"), join(stagingDirectory, "README.md")),
+		cp(
+			join(rootDirectory, "NODELLA_README.md"),
+			join(stagingDirectory, "README.md"),
+		),
 		writeFile(
 			join(stagingDirectory, "package.json"),
 			`${JSON.stringify(manifest, null, 2)}\n`,
@@ -186,6 +222,12 @@ function createPublishedManifest(
 		name: releasePackage.publishedName,
 		version,
 		private: false,
+		homepage: `${repositoryUrl}/blob/main/NODELLA_README.md`,
+		repository: {
+			type: "git",
+			url: `git+${repositoryUrl}.git`,
+			directory: releasePackage.sourceDirectory,
+		},
 		publishConfig: {
 			access: values.access as "public" | "restricted",
 			registry,
@@ -208,14 +250,14 @@ function createPublishedManifest(
 		releasePackage.publishedName,
 	);
 
-	if (releasePackage.publishedName === "@nodellaai/better-auth") {
+	if (releasePackage.publishedName === "@nodella/better-auth") {
 		manifest.dependencies = {
 			...manifest.dependencies,
-			"@better-auth/core": `npm:@nodellaai/better-auth-core@${version}`,
+			"@better-auth/core": `npm:@nodella/better-auth-core@${version}`,
 		};
 	}
 
-	if (releasePackage.publishedName === "@nodellaai/better-auth-api-key") {
+	if (releasePackage.publishedName === "@nodella/better-auth-api-key") {
 		const peerDependencies = Object.fromEntries(
 			Object.entries(manifest.peerDependencies ?? {}).filter(
 				([name]) => name !== "@better-auth/core" && name !== "better-auth",
@@ -224,11 +266,11 @@ function createPublishedManifest(
 
 		manifest.dependencies = {
 			...manifest.dependencies,
-			"@better-auth/core": `npm:@nodellaai/better-auth-core@${version}`,
+			"@better-auth/core": `npm:@nodella/better-auth-core@${version}`,
 		};
 		manifest.peerDependencies = {
 			...peerDependencies,
-			"@nodellaai/better-auth": version,
+			"@nodella/better-auth": version,
 		};
 	}
 
@@ -245,10 +287,10 @@ function resolveDependencyMap(
 	return Object.fromEntries(
 		Object.entries(dependencies).map(([name, dependencyVersion]) => {
 			if (
-				publishedName === "@nodellaai/better-auth-api-key" &&
+				publishedName === "@nodella/better-auth-api-key" &&
 				name === "better-auth"
 			) {
-				return ["@nodellaai/better-auth", version];
+				return ["@nodella/better-auth", version];
 			}
 
 			return [name, resolveDependencyVersion(name, dependencyVersion)];
@@ -315,7 +357,7 @@ async function rewriteSelfImports(directory: string) {
 		const rewritten = source.replace(
 			/(\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)(["'])better-auth((?:\/[^"']*)?)\2/g,
 			(_match, prefix: string, quote: string, subpath: string) =>
-				`${prefix}${quote}@nodellaai/better-auth${subpath}${quote}`,
+				`${prefix}${quote}@nodella/better-auth${subpath}${quote}`,
 		);
 
 		if (rewritten !== source) {

@@ -30,3 +30,5 @@ unpair
 unconfigured
 localisprimary
 untriaged
+isready
+unpublishing

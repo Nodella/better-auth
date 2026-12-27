@@ -58,3 +58,4 @@ esbuild
 hono
 picomatch
 systemjs
+npmjs
