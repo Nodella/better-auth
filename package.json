@@ -78,6 +78,7 @@
     "typecheck": "tsc --build --force",
     "typecheck:dist": "tsc --project tsconfig.dist-check.json",
     "typecheck:consumers": "turbo run typecheck:consumer",
+    "check:upstream-drift": "bun scripts/check-upstream-drift.ts",
     "release:nodella:prepare": "bun scripts/nodella-release.ts",
     "release:nodella:dry-run": "bun scripts/nodella-release.ts --dry-run",
     "release:nodella:publish": "bun scripts/nodella-release.ts --publish"
